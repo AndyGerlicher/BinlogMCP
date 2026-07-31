@@ -205,13 +205,86 @@ Tools supporting formats: GetBuildSummary, GetErrors, GetWarnings, GetTargets, G
 
 ## Performance
 
-Parsed binlogs are cached in memory for ~18x faster repeated access. This means calling multiple tools on the same binlog only parses it once.
+BinlogMcp indexes a binlog once into a **memory-mapped columnar sidecar** and answers every
+subsequent query from that index. Analysis of very large binlogs is fast and bounded in memory.
+
+Measured on a 1 GB binlog (80,313,218 records, 67 M messages, 64 M items):
+
+| | Object tree (`BinaryLog.ReadBuild`) | Streaming index |
+| --- | --- | --- |
+| First analysis | ~100 GB RAM, did not complete | **56 s, 6.2 GB peak** |
+| Subsequent runs | full reparse | **0.10 s** (memory-mapped open) |
+| Full-text search of 67 M messages | not feasible | **~0.9 s** |
+| All 36 analysis tools, end to end | not feasible | **~35 s total, 10 GB peak** |
+
+### How it works
+
+1. **One streaming pass.** The indexer uses `BinaryLog.ReadRecords`, which deserializes each record
+   lazily and retains nothing, instead of `BinaryLog.ReadBuild`, which materializes every project,
+   target, task, message, item and property as a live object graph.
+2. **Messages are never pre-formatted.** `BuildEventArgs.Message` formats its text from a format
+   string plus arguments on demand. Doing that for every record in the sample binlog produces about
+   40 billion characters - roughly 80 GB of strings, and the bulk of the original memory cost. The
+   index stores the format string and its arguments as interned string ids instead, which is about
+   25x smaller, and formats a message only when it appears in a query result.
+3. **Columnar, zero-copy layout.** The sidecar's on-disk layout *is* its in-memory layout, so opening
+   an index is a file mapping plus a few pointer casts rather than a deserialization pass. Parent
+   links are stored as packed integer scope handles, so resolving "which project owns this row" is an
+   array lookup rather than a walk up a tree.
+4. **Two-pass search.** Text search first marks which of the ~3 million *distinct* interned strings
+   match the query, then scans the message columns testing that bit vector - integer work only. Cost
+   scales with distinct strings, not with the 67 million message rows.
+
+### The sidecar file
+
+The index is written next to the binlog as `<name>.binlog.binlogidx`, and is rebuilt automatically
+whenever the binlog changes. Expect it to be several times the size of the binlog: it is stored
+uncompressed so it can be memory-mapped and scanned without decoding. If the binlog's directory is
+not writable, the sidecar falls back to a cache directory under `%TEMP%`.
+
+Add `*.binlogidx` to `.gitignore` if you keep binlogs in a repository.
+
+### Building an index ahead of time
+
+```bash
+# Build (or rebuild) the index and print statistics
+BinlogMcp index path/to/build.binlog [--force]
+
+# Print statistics for an existing index
+BinlogMcp index-stats path/to/build.binlog
+
+# Time a full-text search
+BinlogMcp index-search path/to/build.binlog "Copying file"
+```
 
 **Configuration (optional):**
-- `BINLOG_CACHE_SIZE=10` - Maximum binlogs to cache (default: 10)
-- `BINLOG_CACHE_ENABLED=false` - Disable caching
+- `BINLOG_INDEX_DIR` - Directory to write sidecar indexes to (default: next to the binlog)
+- `BINLOG_INDEX_PERSIST=false` - Never write sidecars next to the binlog; use the temp cache instead
+- `BINLOG_CACHE_SIZE=10` - Maximum indexes to keep mapped (default: 10)
+- `BINLOG_CACHE_ENABLED=false` - Disable the in-process index cache
+- `BINLOG_MAX_RESPONSE_CHARS=4000000` - Global cap on the size of any single tool response
 
 Use `GetCacheStats` to view cache status or clear it.
+
+### Result limits
+
+Tools that can return large result sets accept a `limit` parameter, default 200 and capped at 5000.
+Responses include a `truncated` flag and the true total count when results were cut off. A global
+response-size cap acts as a backstop: a query that would still exceed it returns a short error
+suggesting a smaller `limit` or a narrower filter, rather than a payload no client can consume.
+
+### Regression testing on large binlogs
+
+`LargeBinlogSmokeTests` runs every tool against a large binlog and fails if any tool errors, takes
+longer than 30 seconds, or returns more than 5 MB. It skips silently unless a binlog is supplied:
+
+```bash
+# PowerShell
+$env:BINLOGMCP_LARGE_BINLOG = "path\to\big.binlog"
+dotnet test tests/BinlogMcp.Tests --filter "FullyQualifiedName~LargeBinlogSmokeTests"
+```
+
+Set `BINLOGMCP_SMOKE_LOG` to a file path to watch per-tool timings while the run is in progress.
 
 ## Example Usage
 

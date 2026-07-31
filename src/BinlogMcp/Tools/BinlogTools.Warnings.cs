@@ -1,4 +1,4 @@
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 
@@ -14,34 +14,32 @@ public static partial class BinlogTools
         [Description("Path to the binlog file")] string binlogPath,
         [Description("Minimum count to include in trends (default: 1)")] int minCount = 1)
     {
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            var warnings = new List<Warning>();
-            build.VisitAllChildren<Warning>(w => warnings.Add(w));
+            var warnings = CollectDiagnostics(index, DiagnosticKind.Warning, MaxLimit, out _);
 
-            // Group by warning code
             var byCode = warnings
-                .GroupBy(w => w.Code ?? "Unknown")
+                .GroupBy(w => w.code ?? "Unknown")
                 .Select(g => new
                 {
                     code = g.Key,
                     count = g.Count(),
-                    message = TruncateValue(g.First().Text, 200),
-                    projects = g.Select(w => Path.GetFileName(w.ProjectFile)).Distinct().ToList(),
-                    files = g.Select(w => w.File).Where(f => !string.IsNullOrEmpty(f)).Distinct().Take(10).ToList()
+                    message = TruncateValue(g.First().message, 200),
+                    projects = g.Select(w => w.projectFile != null ? Path.GetFileName(w.projectFile) : null)
+                                .Where(p => p != null).Distinct().ToList(),
+                    files = g.Select(w => w.file).Where(f => !string.IsNullOrEmpty(f)).Distinct().Take(10).ToList()
                 })
                 .Where(x => x.count >= minCount)
                 .OrderByDescending(x => x.count)
                 .ToList();
 
-            // Group by project
             var byProject = warnings
-                .GroupBy(w => Path.GetFileName(w.ProjectFile) ?? "Unknown")
+                .GroupBy(w => w.projectFile != null ? Path.GetFileName(w.projectFile) : "Unknown")
                 .Select(g => new
                 {
                     project = g.Key,
                     count = g.Count(),
-                    topCodes = g.GroupBy(w => w.Code ?? "Unknown")
+                    topCodes = g.GroupBy(w => w.code ?? "Unknown")
                         .OrderByDescending(cg => cg.Count())
                         .Take(5)
                         .Select(cg => new { code = cg.Key, count = cg.Count() })
@@ -51,10 +49,8 @@ public static partial class BinlogTools
                 .OrderByDescending(x => x.count)
                 .ToList();
 
-            // Categorize warnings
-            var categories = CategorizeWarnings(warnings);
+            var categories = CategorizeWarningsFromDiagnostics(warnings);
 
-            // Generate suppression suggestions for most common warnings
             var suppressionSuggestions = byCode
                 .Where(w => w.count >= 3)
                 .Take(10)
@@ -69,7 +65,6 @@ public static partial class BinlogTools
                 })
                 .ToList();
 
-            // Find fix suggestions for common warning types
             var fixSuggestions = byCode
                 .Where(w => !string.IsNullOrEmpty(w.code) && w.code != "Unknown")
                 .Take(15)
@@ -82,15 +77,14 @@ public static partial class BinlogTools
                 .Where(x => !string.IsNullOrEmpty(x.suggestion))
                 .ToList();
 
-            // Warning trends by file extension
             var byFileType = warnings
-                .Where(w => !string.IsNullOrEmpty(w.File))
-                .GroupBy(w => Path.GetExtension(w.File)?.ToLowerInvariant() ?? "unknown")
+                .Where(w => !string.IsNullOrEmpty(w.file))
+                .GroupBy(w => Path.GetExtension(w.file)?.ToLowerInvariant() ?? "unknown")
                 .Select(g => new
                 {
                     extension = g.Key,
                     count = g.Count(),
-                    topCodes = g.GroupBy(w => w.Code ?? "Unknown")
+                    topCodes = g.GroupBy(w => w.code ?? "Unknown")
                         .OrderByDescending(cg => cg.Count())
                         .Take(3)
                         .Select(cg => new { code = cg.Key, count = cg.Count() })
@@ -121,52 +115,53 @@ public static partial class BinlogTools
         });
     }
 
-    private static object CategorizeWarnings(List<Warning> warnings)
+    private static object CategorizeWarningsFromDiagnostics(List<DiagnosticView> warnings)
     {
-        var codeAnalysis = warnings.Where(w => w.Code != null && (
-            w.Code.StartsWith("CA", StringComparison.OrdinalIgnoreCase) ||
-            w.Code.StartsWith("IDE", StringComparison.OrdinalIgnoreCase))).ToList();
+        var codeAnalysis = warnings.Where(w => w.code != null && (
+            w.code.StartsWith("CA", StringComparison.OrdinalIgnoreCase) ||
+            w.code.StartsWith("IDE", StringComparison.OrdinalIgnoreCase))).ToList();
 
-        var compiler = warnings.Where(w => w.Code != null && (
-            w.Code.StartsWith("CS", StringComparison.OrdinalIgnoreCase) ||
-            w.Code.StartsWith("VB", StringComparison.OrdinalIgnoreCase) ||
-            w.Code.StartsWith("FS", StringComparison.OrdinalIgnoreCase))).ToList();
+        var compiler = warnings.Where(w => w.code != null && (
+            w.code.StartsWith("CS", StringComparison.OrdinalIgnoreCase) ||
+            w.code.StartsWith("VB", StringComparison.OrdinalIgnoreCase) ||
+            w.code.StartsWith("FS", StringComparison.OrdinalIgnoreCase))).ToList();
 
-        var msbuild = warnings.Where(w => w.Code != null &&
-            w.Code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)).ToList();
+        var msbuild = warnings.Where(w => w.code != null &&
+            w.code.StartsWith("MSB", StringComparison.OrdinalIgnoreCase)).ToList();
 
-        var nuget = warnings.Where(w => w.Code != null &&
-            w.Code.StartsWith("NU", StringComparison.OrdinalIgnoreCase)).ToList();
+        var nuget = warnings.Where(w => w.code != null &&
+            w.code.StartsWith("NU", StringComparison.OrdinalIgnoreCase)).ToList();
 
-        var security = warnings.Where(w => w.Code != null && (
-            w.Code.StartsWith("SEC", StringComparison.OrdinalIgnoreCase) ||
-            w.Code.StartsWith("SCS", StringComparison.OrdinalIgnoreCase) ||
-            (w.Code.StartsWith("CA", StringComparison.OrdinalIgnoreCase) &&
-             w.Text != null && w.Text.Contains("security", StringComparison.OrdinalIgnoreCase)))).ToList();
+        var security = warnings.Where(w => w.code != null && (
+            w.code.StartsWith("SEC", StringComparison.OrdinalIgnoreCase) ||
+            w.code.StartsWith("SCS", StringComparison.OrdinalIgnoreCase) ||
+            (w.code.StartsWith("CA", StringComparison.OrdinalIgnoreCase) &&
+             w.message != null && w.message.Contains("security", StringComparison.OrdinalIgnoreCase)))).ToList();
 
-        var nullable = warnings.Where(w => w.Code != null && (
-            w.Code.StartsWith("CS86", StringComparison.OrdinalIgnoreCase) ||
-            w.Code.StartsWith("CS87", StringComparison.OrdinalIgnoreCase))).ToList();
+        var nullable = warnings.Where(w => w.code != null && (
+            w.code.StartsWith("CS86", StringComparison.OrdinalIgnoreCase) ||
+            w.code.StartsWith("CS87", StringComparison.OrdinalIgnoreCase))).ToList();
 
-        var other = warnings.Except(codeAnalysis).Except(compiler).Except(msbuild)
+        var other = warnings
+            .Except(codeAnalysis).Except(compiler).Except(msbuild)
             .Except(nuget).Except(security).Except(nullable).ToList();
 
         return new
         {
-            codeAnalysis = new { count = codeAnalysis.Count, topCodes = GetTopWarningCodes(codeAnalysis, 5) },
-            compiler = new { count = compiler.Count, topCodes = GetTopWarningCodes(compiler, 5) },
-            msbuild = new { count = msbuild.Count, topCodes = GetTopWarningCodes(msbuild, 5) },
-            nuget = new { count = nuget.Count, topCodes = GetTopWarningCodes(nuget, 5) },
-            security = new { count = security.Count, topCodes = GetTopWarningCodes(security, 5) },
-            nullable = new { count = nullable.Count, topCodes = GetTopWarningCodes(nullable, 5) },
-            other = new { count = other.Count, topCodes = GetTopWarningCodes(other, 5) }
+            codeAnalysis = new { count = codeAnalysis.Count, topCodes = GetTopWarningCodesFromDiagnostics(codeAnalysis, 5) },
+            compiler = new { count = compiler.Count, topCodes = GetTopWarningCodesFromDiagnostics(compiler, 5) },
+            msbuild = new { count = msbuild.Count, topCodes = GetTopWarningCodesFromDiagnostics(msbuild, 5) },
+            nuget = new { count = nuget.Count, topCodes = GetTopWarningCodesFromDiagnostics(nuget, 5) },
+            security = new { count = security.Count, topCodes = GetTopWarningCodesFromDiagnostics(security, 5) },
+            nullable = new { count = nullable.Count, topCodes = GetTopWarningCodesFromDiagnostics(nullable, 5) },
+            other = new { count = other.Count, topCodes = GetTopWarningCodesFromDiagnostics(other, 5) }
         };
     }
 
-    private static List<object> GetTopWarningCodes(List<Warning> warnings, int count)
+    private static List<object> GetTopWarningCodesFromDiagnostics(List<DiagnosticView> warnings, int count)
     {
         return warnings
-            .GroupBy(w => w.Code ?? "Unknown")
+            .GroupBy(w => w.code ?? "Unknown")
             .OrderByDescending(g => g.Count())
             .Take(count)
             .Select(g => new { code = (object)g.Key, count = (object)g.Count() })
@@ -203,7 +198,6 @@ public static partial class BinlogTools
     {
         var suggestions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            // Nullable reference type warnings
             ["CS8600"] = "Initialize variable or use nullable type (Type?)",
             ["CS8601"] = "Add null check before dereferencing",
             ["CS8602"] = "Add null check or use null-conditional operator (?.)",
@@ -213,8 +207,6 @@ public static partial class BinlogTools
             ["CS8619"] = "Use correct nullability annotation",
             ["CS8625"] = "Pass non-null value or change parameter to nullable",
             ["CS8767"] = "Add nullability annotation to match overridden member",
-
-            // Common compiler warnings
             ["CS0168"] = "Remove unused variable or use discard (_)",
             ["CS0169"] = "Remove unused field or add usage",
             ["CS0219"] = "Remove unused variable assignment",
@@ -225,8 +217,6 @@ public static partial class BinlogTools
             ["CS0618"] = "Update to non-obsolete API or suppress if intentional",
             ["CS1591"] = "Add XML documentation comment or disable documentation generation",
             ["CS1998"] = "Add await or remove async modifier",
-
-            // Code analysis warnings
             ["CA1031"] = "Catch specific exception types instead of base Exception",
             ["CA1062"] = "Add null check for public method parameter",
             ["CA1303"] = "Pass literal as parameter or use resource string",
@@ -239,8 +229,6 @@ public static partial class BinlogTools
             ["CA2000"] = "Dispose IDisposable objects before losing scope",
             ["CA2007"] = "Call ConfigureAwait(false) on awaited task",
             ["CA2227"] = "Make collection property read-only or remove setter",
-
-            // IDE suggestions
             ["IDE0001"] = "Simplify type name",
             ["IDE0002"] = "Simplify member access",
             ["IDE0003"] = "Remove 'this' qualification",
@@ -252,14 +240,10 @@ public static partial class BinlogTools
             ["IDE0059"] = "Remove unnecessary value assignment",
             ["IDE0060"] = "Remove unused parameter",
             ["IDE0161"] = "Use file-scoped namespace",
-
-            // MSBuild warnings
             ["MSB3277"] = "Resolve assembly version conflicts - check binding redirects",
             ["MSB3243"] = "Reference conflict - consolidate package versions",
             ["MSB3270"] = "Processor architecture mismatch - align project settings",
             ["MSB3276"] = "Multiple assemblies with same identity - remove duplicates",
-
-            // NuGet warnings
             ["NU1603"] = "Update package to supported version",
             ["NU1605"] = "Package downgrade detected - consolidate versions",
             ["NU1608"] = "Package version outside dependency constraint",

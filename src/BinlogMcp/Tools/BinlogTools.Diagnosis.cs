@@ -1,4 +1,4 @@
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 
@@ -14,71 +14,55 @@ public static partial class BinlogTools
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Failure Diagnosis", build =>
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Failure Diagnosis", index =>
         {
-            var errors = new List<Error>();
-            var warnings = new List<Warning>();
+            var errors = CollectDiagnostics(index, DiagnosticKind.Error, MaxLimit, out var totalErrors);
+            var warnings = CollectDiagnostics(index, DiagnosticKind.Warning, MaxLimit, out var totalWarnings);
 
-            build.VisitAllChildren<BaseNode>(node =>
-            {
-                switch (node)
-                {
-                    case Error e:
-                        errors.Add(e);
-                        break;
-                    case Warning w:
-                        warnings.Add(w);
-                        break;
-                }
-            });
-
-            if (build.Succeeded && errors.Count == 0)
+            if (index.BuildSucceeded == 1 && totalErrors == 0)
             {
                 return new
                 {
                     file = binlogPath,
                     succeeded = true,
                     message = "Build succeeded with no errors",
-                    warningCount = warnings.Count
+                    warningCount = (int)totalWarnings
                 };
             }
 
             // Categorize errors
             var categorizedErrors = errors
-                .GroupBy(e => CategorizeError(e))
+                .GroupBy(e => CategorizeError(e.code, e.message))
                 .Select(g => new
                 {
                     category = g.Key,
                     count = g.Count(),
                     priority = GetCategoryPriority(g.Key),
                     description = GetCategoryDescription(g.Key),
-                    suggestions = GetCategorySuggestions(g.Key, g.ToList()),
+                    suggestions = GetCategorySuggestions(g.Key, g.Select(e => (e.code, e.message, e.file)).ToList()),
                     errors = g.Take(5).Select(e => new
                     {
-                        code = e.Code,
-                        message = e.Text,
-                        file = e.File,
-                        line = e.LineNumber,
-                        project = Path.GetFileName(e.ProjectFile)
+                        code = e.code,
+                        message = e.message,
+                        file = e.file,
+                        line = e.lineNumber,
+                        project = e.projectFile != null ? Path.GetFileName(e.projectFile) : null
                     }).ToList()
                 })
                 .OrderBy(c => c.priority)
                 .ToList();
 
-            // Find root causes
-            var rootCauses = FindRootCauses(errors);
-
-            // Detect patterns
-            var patterns = DetectFailurePatterns(errors, warnings);
+            var rootCauses = FindRootCausesFromDiagnostics(errors);
+            var patterns = DetectFailurePatternsFromDiagnostics(errors, warnings);
 
             return new
             {
                 file = binlogPath,
-                succeeded = build.Succeeded,
+                succeeded = index.BuildSucceeded == 1,
                 summary = new
                 {
-                    totalErrors = errors.Count,
-                    totalWarnings = warnings.Count,
+                    totalErrors = (int)totalErrors,
+                    totalWarnings = (int)totalWarnings,
                     errorCategories = categorizedErrors.Count,
                     likelyRootCauses = rootCauses.Count
                 },
@@ -89,12 +73,11 @@ public static partial class BinlogTools
         });
     }
 
-    private static string CategorizeError(Error error)
+    private static string CategorizeError(string? code, string? text)
     {
-        var code = error.Code ?? "";
-        var text = error.Text ?? "";
+        code ??= "";
+        text ??= "";
 
-        // C# Compiler errors
         if (code.StartsWith("CS"))
         {
             return code switch
@@ -116,7 +99,6 @@ public static partial class BinlogTools
             };
         }
 
-        // MSBuild errors
         if (code.StartsWith("MSB"))
         {
             return code switch
@@ -129,24 +111,16 @@ public static partial class BinlogTools
             };
         }
 
-        // NuGet errors
         if (code.StartsWith("NU"))
-        {
             return "NuGetError";
-        }
 
-        // Check by message content
         if (text.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
             text.Contains("does not exist", StringComparison.OrdinalIgnoreCase))
-        {
             return "FileNotFound";
-        }
 
         if (text.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
             text.Contains("access denied", StringComparison.OrdinalIgnoreCase))
-        {
             return "PermissionError";
-        }
 
         return "Other";
     }
@@ -155,12 +129,12 @@ public static partial class BinlogTools
     {
         return category switch
         {
-            "NuGetError" => 1,        // Fix package issues first
+            "NuGetError" => 1,
             "MissingAssemblyReference" => 2,
             "MissingMetadataFile" => 2,
             "ProjectNotFound" => 3,
             "FileNotFound" => 3,
-            "MissingType" => 4,       // Often caused by above
+            "MissingType" => 4,
             "MissingNamespace" => 4,
             "MissingMember" => 5,
             "SyntaxError" => 6,
@@ -202,7 +176,7 @@ public static partial class BinlogTools
         };
     }
 
-    private static List<string> GetCategorySuggestions(string category, List<Error> errors)
+    private static List<string> GetCategorySuggestions(string category, List<(string? code, string? message, string? file)> errors)
     {
         var suggestions = new List<string>();
 
@@ -211,15 +185,13 @@ public static partial class BinlogTools
             case "MissingType":
             case "MissingNamespace":
                 var missingTypes = errors
-                    .Select(e => ExtractTypeName(e.Text))
+                    .Select(e => ExtractTypeName(e.message))
                     .Where(t => !string.IsNullOrEmpty(t))
                     .Distinct()
                     .Take(3)
                     .ToList();
                 if (missingTypes.Count > 0)
-                {
                     suggestions.Add($"Add missing using directives for: {string.Join(", ", missingTypes)}");
-                }
                 suggestions.Add("Check if required NuGet packages are installed");
                 suggestions.Add("Verify project references are correct");
                 break;
@@ -245,15 +217,13 @@ public static partial class BinlogTools
             case "ProjectNotFound":
             case "FileNotFound":
                 var missingFiles = errors
-                    .Select(e => e.File)
+                    .Select(e => e.file)
                     .Where(f => !string.IsNullOrEmpty(f))
                     .Distinct()
                     .Take(3)
                     .ToList();
                 if (missingFiles.Count > 0)
-                {
                     suggestions.Add($"Check paths: {string.Join(", ", missingFiles)}");
-                }
                 suggestions.Add("Verify file paths in project references");
                 break;
 
@@ -281,58 +251,52 @@ public static partial class BinlogTools
         if (string.IsNullOrEmpty(errorText))
             return null;
 
-        // Try to extract type name from common error patterns
         var patterns = new[] { "'([^']+)'", "\"([^\"]+)\"" };
         foreach (var pattern in patterns)
         {
             var match = System.Text.RegularExpressions.Regex.Match(errorText, pattern);
             if (match.Success && match.Groups.Count > 1)
-            {
                 return match.Groups[1].Value;
-            }
         }
         return null;
     }
 
-    private static List<object> FindRootCauses(List<Error> errors)
+    private static List<object> FindRootCausesFromDiagnostics(List<DiagnosticView> errors)
     {
         var rootCauses = new List<object>();
 
-        // CS0006 (missing metadata file) often causes cascading CS0246 errors
-        var metadataErrors = errors.Where(e => e.Code == "CS0006").ToList();
+        var metadataErrors = errors.Where(e => e.code == "CS0006").ToList();
         if (metadataErrors.Count > 0)
         {
             rootCauses.Add(new
             {
                 type = "MissingAssembly",
                 description = "Missing assembly/metadata file causing cascading type resolution errors",
-                affectedFiles = metadataErrors.Select(e => e.Text).Distinct().Take(5).ToList(),
+                affectedFiles = metadataErrors.Select(e => e.message).Distinct().Take(5).ToList(),
                 suggestion = "Rebuild dependencies first, or run 'dotnet restore'"
             });
         }
 
-        // NU* errors block the whole build
-        var nugetErrors = errors.Where(e => e.Code?.StartsWith("NU") == true).ToList();
+        var nugetErrors = errors.Where(e => e.code?.StartsWith("NU") == true).ToList();
         if (nugetErrors.Count > 0)
         {
             rootCauses.Add(new
             {
                 type = "NuGetFailure",
                 description = "NuGet restore failed - this blocks compilation",
-                packages = nugetErrors.Select(e => e.Text).Distinct().Take(5).ToList(),
+                packages = nugetErrors.Select(e => e.message).Distinct().Take(5).ToList(),
                 suggestion = "Fix NuGet issues first: check package sources, versions, and network connectivity"
             });
         }
 
-        // MSB3202 (project not found) causes dependent projects to fail
-        var projectNotFound = errors.Where(e => e.Code == "MSB3202").ToList();
+        var projectNotFound = errors.Where(e => e.code == "MSB3202").ToList();
         if (projectNotFound.Count > 0)
         {
             rootCauses.Add(new
             {
                 type = "MissingProject",
                 description = "Referenced project not found - dependent projects will fail",
-                projects = projectNotFound.Select(e => e.File).Distinct().Take(5).ToList(),
+                projects = projectNotFound.Select(e => e.file).Distinct().Take(5).ToList(),
                 suggestion = "Check project paths in .csproj files"
             });
         }
@@ -340,14 +304,13 @@ public static partial class BinlogTools
         return rootCauses;
     }
 
-    private static List<object> DetectFailurePatterns(List<Error> errors, List<Warning> warnings)
+    private static List<object> DetectFailurePatternsFromDiagnostics(List<DiagnosticView> errors, List<DiagnosticView> warnings)
     {
         var patterns = new List<object>();
 
-        // Pattern: Many CS0246 errors from same project = likely missing package/reference
         var typeErrorsByProject = errors
-            .Where(e => e.Code == "CS0246")
-            .GroupBy(e => e.ProjectFile)
+            .Where(e => e.code == "CS0246")
+            .GroupBy(e => e.projectFile)
             .Where(g => g.Count() >= 3)
             .ToList();
 
@@ -356,14 +319,13 @@ public static partial class BinlogTools
             patterns.Add(new
             {
                 pattern = "MissingDependencyCluster",
-                project = Path.GetFileName(group.Key),
+                project = group.Key != null ? Path.GetFileName(group.Key) : null,
                 description = $"Multiple missing type errors ({group.Count()}) suggest a missing package or project reference",
                 suggestion = "Check PackageReferences and ProjectReferences in this project"
             });
         }
 
-        // Pattern: CS0006 followed by many CS0246 = rebuild needed
-        if (errors.Any(e => e.Code == "CS0006") && errors.Count(e => e.Code == "CS0246") > 5)
+        if (errors.Any(e => e.code == "CS0006") && errors.Count(e => e.code == "CS0246") > 5)
         {
             patterns.Add(new
             {
@@ -373,9 +335,8 @@ public static partial class BinlogTools
             });
         }
 
-        // Pattern: Same error code many times = systematic issue
         var repeatedErrors = errors
-            .GroupBy(e => e.Code)
+            .GroupBy(e => e.code)
             .Where(g => g.Count() >= 10)
             .ToList();
 

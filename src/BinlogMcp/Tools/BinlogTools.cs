@@ -1,11 +1,12 @@
 using BinlogMcp.Formatting;
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 using System.Text.Json;
 
 namespace BinlogMcp.Tools;
 
+/// <summary>MCP tools for analyzing MSBuild binary logs.</summary>
 [McpServerToolType]
 public static partial class BinlogTools
 {
@@ -19,6 +20,48 @@ public static partial class BinlogTools
         "Copy", "Move", "Delete", "Touch", "MakeDir", "RemoveDir",
         "WriteLinesToFile", "ReadLinesFromFile", "Exec", "DownloadFile"
     };
+
+    /// <summary>Default number of rows a tool returns when the caller does not specify a limit.</summary>
+    internal const int DefaultLimit = 200;
+
+    /// <summary>Hard ceiling on the number of rows any single tool call may return.</summary>
+    internal const int MaxLimit = 5000;
+
+    /// <summary>Clamps a caller-supplied limit into the supported range.</summary>
+    internal static int ClampLimit(int limit) => limit <= 0 ? DefaultLimit : Math.Min(limit, MaxLimit);
+
+    /// <summary>
+    /// Largest response any tool may return, in characters. Configurable via
+    /// <c>BINLOG_MAX_RESPONSE_CHARS</c>.
+    /// </summary>
+    /// <remarks>
+    /// Per-tool limits are the primary defence, but this is the backstop that guarantees a single
+    /// pathological query can never emit a payload too large for an MCP client to consume.
+    /// </remarks>
+    internal static int MaxResponseChars { get; } = GetMaxResponseChars();
+
+    private static int GetMaxResponseChars()
+    {
+        var configured = Environment.GetEnvironmentVariable("BINLOG_MAX_RESPONSE_CHARS");
+        return int.TryParse(configured, out var value) && value > 4096 ? value : 4_000_000;
+    }
+
+    /// <summary>
+    /// Replaces an oversized response with a short diagnostic telling the caller how to narrow it.
+    /// </summary>
+    private static string EnforceResponseLimit(string response, string toolContext)
+    {
+        if (response.Length <= MaxResponseChars)
+            return response;
+
+        return JsonSerializer.Serialize(new
+        {
+            error = $"Result too large: {response.Length:N0} characters exceeds the {MaxResponseChars:N0} character limit.",
+            hint = "Re-run with a smaller 'limit', or add a filter to narrow the result set.",
+            context = toolContext,
+            truncated = true
+        }, JsonOptions);
+    }
 
     [McpServerTool, Description("Gets binlog cache statistics and optionally clears the cache")]
     public static string GetCacheStats(
@@ -104,51 +147,51 @@ public static partial class BinlogTools
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Build Summary", build =>
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Build Summary", index =>
         {
-            var errors = new List<Error>();
-            var warnings = new List<Warning>();
-            var projects = new List<Project>();
-
-            build.VisitAllChildren<BaseNode>(node =>
+            var errorCount = 0;
+            var warningCount = 0;
+            for (long i = 0; i < index.Diagnostics.Count; i++)
             {
-                switch (node)
-                {
-                    case Error e:
-                        errors.Add(e);
-                        break;
-                    case Warning w:
-                        warnings.Add(w);
-                        break;
-                    case Project p:
-                        projects.Add(p);
-                        break;
-                }
-            });
+                if (index.Diagnostics[i].Kind == DiagnosticKind.Error)
+                    errorCount++;
+                else
+                    warningCount++;
+            }
 
-            var duration = GetDuration(build.StartTime, build.EndTime);
+            var duration = TimeSpan.FromTicks(Math.Max(0, index.BuildEndTicks - index.BuildStartTicks));
+
+            var distinctProjects = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            for (long i = 0; i < index.Projects.Count; i++)
+            {
+                var project = index.Projects[i];
+                var name = index.GetString(project.NameId);
+                if (name is not null)
+                    distinctProjects.TryAdd(name, index.GetString(project.TargetFrameworkId));
+            }
 
             return new
             {
                 file = binlogPath,
-                succeeded = build.Succeeded,
-                startTime = build.StartTime.ToDateTimeString(),
-                endTime = build.EndTime.ToDateTimeString(),
+                succeeded = index.BuildSucceeded == 1,
+                truncated = index.Truncated,
+                startTime = BinlogIndexQuery.ToDateTime(index.BuildStartTicks).ToDateTimeString(),
+                endTime = BinlogIndexQuery.ToDateTime(index.BuildEndTicks).ToDateTimeString(),
                 duration = new
                 {
                     totalSeconds = duration.TotalSeconds,
                     formatted = FormatDuration(duration)
                 },
-                errorCount = errors.Count,
-                warningCount = warnings.Count,
-                projectCount = projects.DistinctBy(p => p.Name).Count(),
-                projects = projects
-                    .DistinctBy(p => p.Name)
-                    .Select(p => new
-                    {
-                        name = p.Name,
-                        targetFramework = p.TargetFramework
-                    }).ToList()
+                errorCount,
+                warningCount,
+                projectCount = distinctProjects.Count,
+                targetCount = index.Targets.Count,
+                taskCount = index.Tasks.Count,
+                messageCount = index.MessageCount,
+                projects = distinctProjects
+                    .Take(MaxLimit)
+                    .Select(p => new { name = p.Key, targetFramework = p.Value })
+                    .ToList()
             };
         });
     }
@@ -165,29 +208,24 @@ public static partial class BinlogTools
     [McpServerTool, Description("Gets all errors from a binlog file")]
     public static string GetErrors(
         [Description("Path to the binlog file")] string binlogPath,
-        [Description("Output format: json (default), markdown, csv")] string format = "json")
+        [Description("Output format: json (default), markdown, csv")] string format = "json",
+        [Description("Maximum number of errors to return (default: 200, max: 5000)")] int limit = DefaultLimit)
     {
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Build Errors", build =>
-        {
-            var errors = new List<Error>();
-            build.VisitAllChildren<Error>(e => errors.Add(e));
+        var effectiveLimit = ClampLimit(limit);
 
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Build Errors", index =>
+        {
+            var errors = CollectDiagnostics(index, DiagnosticKind.Error, effectiveLimit, out var total);
             return new
             {
                 file = binlogPath,
-                count = errors.Count,
-                errors = errors.Select(e => new
-                {
-                    message = e.Text,
-                    code = e.Code,
-                    file = e.File,
-                    lineNumber = e.LineNumber,
-                    columnNumber = e.ColumnNumber,
-                    projectFile = e.ProjectFile
-                }).ToList()
+                count = total,
+                returned = errors.Count,
+                truncated = total > errors.Count,
+                errors
             };
         });
     }
@@ -195,34 +233,81 @@ public static partial class BinlogTools
     [McpServerTool, Description("Gets all warnings from a binlog file")]
     public static string GetWarnings(
         [Description("Path to the binlog file")] string binlogPath,
-        [Description("Output format: json (default), markdown, csv")] string format = "json")
+        [Description("Output format: json (default), markdown, csv")] string format = "json",
+        [Description("Maximum number of warnings to return (default: 200, max: 5000)")] int limit = DefaultLimit)
     {
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Build Warnings", build =>
-        {
-            var warnings = new List<Warning>();
-            build.VisitAllChildren<Warning>(w => warnings.Add(w));
+        var effectiveLimit = ClampLimit(limit);
 
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Build Warnings", index =>
+        {
+            var warnings = CollectDiagnostics(index, DiagnosticKind.Warning, effectiveLimit, out var total);
             return new
             {
                 file = binlogPath,
-                count = warnings.Count,
-                warnings = warnings.Select(w => new
-                {
-                    message = w.Text,
-                    code = w.Code,
-                    file = w.File,
-                    lineNumber = w.LineNumber,
-                    columnNumber = w.ColumnNumber,
-                    projectFile = w.ProjectFile
-                }).ToList()
+                count = total,
+                returned = warnings.Count,
+                truncated = total > warnings.Count,
+                warnings
             };
         });
     }
 
-    // Shared helper methods used by multiple partial classes
+    /// <summary>
+    /// Collects diagnostics of one kind, materializing text only for rows that fit inside the limit.
+    /// </summary>
+    internal static List<DiagnosticView> CollectDiagnostics(BinlogIndex index, DiagnosticKind kind, int limit, out long total)
+    {
+        var results = new List<DiagnosticView>();
+        total = 0;
+
+        for (long i = 0; i < index.Diagnostics.Count; i++)
+        {
+            var diagnostic = index.Diagnostics[i];
+            if (diagnostic.Kind != kind)
+                continue;
+
+            total++;
+            if (results.Count >= limit)
+                continue;
+
+            results.Add(new DiagnosticView(
+                index.GetString(diagnostic.MessageId),
+                index.GetString(diagnostic.CodeId),
+                index.GetString(diagnostic.FileId),
+                diagnostic.LineNumber,
+                diagnostic.ColumnNumber,
+                index.GetString(diagnostic.ProjectFileId) ?? index.GetProjectFile(diagnostic.Scope),
+                index.GetProjectName(diagnostic.Scope),
+                index.GetTargetName(diagnostic.Scope),
+                index.GetTaskName(diagnostic.Scope)));
+        }
+
+        return results;
+    }
+
+    /// <summary>A diagnostic row projected for JSON output.</summary>
+    /// <param name="message">Formatted diagnostic text.</param>
+    /// <param name="code">Diagnostic code, such as CS1002.</param>
+    /// <param name="file">Source file the diagnostic points at.</param>
+    /// <param name="lineNumber">One-based line number.</param>
+    /// <param name="columnNumber">One-based column number.</param>
+    /// <param name="projectFile">Owning project file.</param>
+    /// <param name="project">Owning project display name.</param>
+    /// <param name="target">Owning target name.</param>
+    /// <param name="task">Owning task name.</param>
+    public readonly record struct DiagnosticView(
+        string? message,
+        string? code,
+        string? file,
+        int lineNumber,
+        int columnNumber,
+        string? projectFile,
+        string? project,
+        string? target,
+        string? task);
 
     #region Validation Helpers
 
@@ -251,13 +336,12 @@ public static partial class BinlogTools
 
     #endregion
 
-    #region Binlog Execution Helpers
+    #region Index Execution Helpers
 
     /// <summary>
-    /// Executes a tool that operates on a single binlog file with standard error handling.
-    /// Uses the BinlogCache for improved performance on repeated reads.
+    /// Executes a tool against the streaming index for a single binlog, with standard error handling.
     /// </summary>
-    internal static string ExecuteBinlogTool(string binlogPath, Func<Build, object> toolLogic)
+    internal static string ExecuteBinlogTool(string binlogPath, Func<BinlogIndex, object> toolLogic)
     {
         var validationError = ValidateFileExists(binlogPath);
         if (validationError != null)
@@ -265,9 +349,8 @@ public static partial class BinlogTools
 
         try
         {
-            var build = BinlogCache.GetOrLoad(binlogPath);
-            var result = toolLogic(build);
-            return JsonSerializer.Serialize(result, JsonOptions);
+            using var lease = BinlogCache.Acquire(binlogPath);
+            return EnforceResponseLimit(JsonSerializer.Serialize(toolLogic(lease.Index), JsonOptions), binlogPath);
         }
         catch (Exception ex)
         {
@@ -276,14 +359,13 @@ public static partial class BinlogTools
     }
 
     /// <summary>
-    /// Executes a tool that operates on a single binlog file with format support.
-    /// Uses the BinlogCache for improved performance on repeated reads.
+    /// Executes a tool against the streaming index for a single binlog, with format support.
     /// </summary>
     internal static string ExecuteBinlogToolWithFormat(
         string binlogPath,
         OutputFormat format,
         string title,
-        Func<Build, object> toolLogic)
+        Func<BinlogIndex, object> toolLogic)
     {
         var validationError = ValidateFileExists(binlogPath);
         if (validationError != null)
@@ -291,9 +373,8 @@ public static partial class BinlogTools
 
         try
         {
-            var build = BinlogCache.GetOrLoad(binlogPath);
-            var result = toolLogic(build);
-            return OutputFormatter.Format(result, format, title);
+            using var lease = BinlogCache.Acquire(binlogPath);
+            return EnforceResponseLimit(OutputFormatter.Format(toolLogic(lease.Index), format, title), title);
         }
         catch (Exception ex)
         {
@@ -301,14 +382,11 @@ public static partial class BinlogTools
         }
     }
 
-    /// <summary>
-    /// Executes a tool that compares two binlog files with standard error handling.
-    /// Uses the BinlogCache for improved performance on repeated reads.
-    /// </summary>
+    /// <summary>Executes a tool that compares the indexes of two binlogs.</summary>
     internal static string ExecuteBinlogComparison(
         string baselinePath,
         string comparisonPath,
-        Func<Build, Build, object> toolLogic)
+        Func<BinlogIndex, BinlogIndex, object> toolLogic)
     {
         var baselineError = ValidateFileExists(baselinePath, "Baseline");
         if (baselineError != null)
@@ -320,10 +398,9 @@ public static partial class BinlogTools
 
         try
         {
-            var baselineBuild = BinlogCache.GetOrLoad(baselinePath);
-            var comparisonBuild = BinlogCache.GetOrLoad(comparisonPath);
-            var result = toolLogic(baselineBuild, comparisonBuild);
-            return JsonSerializer.Serialize(result, JsonOptions);
+            using var baseline = BinlogCache.Acquire(baselinePath);
+            using var comparison = BinlogCache.Acquire(comparisonPath);
+            return EnforceResponseLimit(JsonSerializer.Serialize(toolLogic(baseline.Index, comparison.Index), JsonOptions), baselinePath);
         }
         catch (Exception ex)
         {
@@ -331,16 +408,13 @@ public static partial class BinlogTools
         }
     }
 
-    /// <summary>
-    /// Executes a tool that compares two binlog files with format support.
-    /// Uses the BinlogCache for improved performance on repeated reads.
-    /// </summary>
+    /// <summary>Executes a tool that compares the indexes of two binlogs, with format support.</summary>
     internal static string ExecuteBinlogComparisonWithFormat(
         string baselinePath,
         string comparisonPath,
         OutputFormat format,
         string title,
-        Func<Build, Build, object> toolLogic)
+        Func<BinlogIndex, BinlogIndex, object> toolLogic)
     {
         var baselineError = ValidateFileExists(baselinePath, "Baseline");
         if (baselineError != null)
@@ -352,10 +426,9 @@ public static partial class BinlogTools
 
         try
         {
-            var baselineBuild = BinlogCache.GetOrLoad(baselinePath);
-            var comparisonBuild = BinlogCache.GetOrLoad(comparisonPath);
-            var result = toolLogic(baselineBuild, comparisonBuild);
-            return OutputFormatter.Format(result, format, title);
+            using var baseline = BinlogCache.Acquire(baselinePath);
+            using var comparison = BinlogCache.Acquire(comparisonPath);
+            return EnforceResponseLimit(OutputFormatter.Format(toolLogic(baseline.Index, comparison.Index), format, title), title);
         }
         catch (Exception ex)
         {
@@ -396,61 +469,7 @@ public static partial class BinlogTools
 
     #endregion
 
-    #region Parameter Extraction Helpers
-
-    /// <summary>
-    /// Gets the first value of a named parameter from a node's children.
-    /// Parameter values are stored in child Item nodes, not on the Parameter itself.
-    /// </summary>
-    internal static string? GetParameterValue(TreeNode node, string parameterName)
-    {
-        foreach (var child in node.Children)
-        {
-            if (child is Parameter param &&
-                param.Name.Equals(parameterName, StringComparison.OrdinalIgnoreCase))
-            {
-                return param.Children.OfType<Item>().FirstOrDefault()?.Text;
-            }
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// Gets all values of a named parameter from a node's children.
-    /// </summary>
-    internal static List<string> GetParameterValues(TreeNode node, string parameterName)
-    {
-        foreach (var child in node.Children)
-        {
-            if (child is Parameter param &&
-                param.Name.Equals(parameterName, StringComparison.OrdinalIgnoreCase))
-            {
-                return param.Children.OfType<Item>().Select(i => i.Text).ToList();
-            }
-        }
-        return [];
-    }
-
-    /// <summary>
-    /// Gets the first matching parameter value from a list of parameter names.
-    /// </summary>
-    internal static string? GetFirstParameterValue(TreeNode node, params string[] parameterNames)
-    {
-        foreach (var child in node.Children)
-        {
-            if (child is Parameter param &&
-                parameterNames.Any(n => param.Name.Equals(n, StringComparison.OrdinalIgnoreCase)))
-            {
-                return param.Children.OfType<Item>().FirstOrDefault()?.Text;
-            }
-        }
-        return null;
-    }
-
-    #endregion
-
     #region String Helpers
-
     /// <summary>
     /// Truncates a string to a maximum length, appending "..." if truncated.
     /// </summary>
@@ -459,46 +478,6 @@ public static partial class BinlogTools
         if (string.IsNullOrEmpty(value))
             return value;
         return value.Length <= maxLength ? value : value[..maxLength] + "...";
-    }
-
-    #endregion
-
-    #region Project Resolution Helpers
-
-    internal static string? GetProjectName(BaseNode node)
-    {
-        var current = node.Parent;
-        while (current != null)
-        {
-            if (current is Project p)
-                return p.Name;
-            current = current.Parent;
-        }
-        return null;
-    }
-
-    internal static string? GetProjectFile(BaseNode node)
-    {
-        var current = node.Parent;
-        while (current != null)
-        {
-            if (current is Project p)
-                return p.ProjectFile;
-            current = current.Parent;
-        }
-        return null;
-    }
-
-    internal static string? GetParentTargetName(BaseNode node)
-    {
-        var current = node.Parent;
-        while (current != null)
-        {
-            if (current is Target t)
-                return t.Name;
-            current = current.Parent;
-        }
-        return null;
     }
 
     #endregion

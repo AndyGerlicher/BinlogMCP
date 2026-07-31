@@ -1,4 +1,4 @@
-using Microsoft.Build.Logging.StructuredLogger;
+﻿using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 
@@ -21,93 +21,44 @@ public static partial class BinlogTools
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Evaluated Project", build =>
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "Evaluated Project", index =>
         {
-            // Collect all evaluation data
-            var properties = new List<Property>();
-            var addItems = new List<AddItem>();
-            var imports = new List<Import>();
-            var evaluations = new List<ProjectEvaluation>();
-            var projects = new List<Project>();
+            var (evalIndex, evalName, evalFile) = FindTargetEvaluation(index, projectFilter);
 
-            build.VisitAllChildren<BaseNode>(node =>
+            if (evalIndex < 0)
             {
-                switch (node)
-                {
-                    case Property p:
-                        properties.Add(p);
-                        break;
-                    case AddItem a:
-                        addItems.Add(a);
-                        break;
-                    case Import i:
-                        imports.Add(i);
-                        break;
-                    case ProjectEvaluation pe:
-                        evaluations.Add(pe);
-                        break;
-                    case Project proj:
-                        projects.Add(proj);
-                        break;
-                }
-            });
-
-            // Determine which project to analyze
-            var targetProject = DetermineTargetProject(evaluations, projects, projectFilter);
-            if (targetProject == null)
-            {
-                return new
+                var available = new List<string>();
+                for (long i = 0; i < index.Evaluations.Count; i++)
+                    available.Add(Path.GetFileNameWithoutExtension(index.GetString(index.Evaluations[i].ProjectFileId) ?? "") ?? "");
+                return (object)new
                 {
                     error = projectFilter != null
                         ? $"Project matching '{projectFilter}' not found"
                         : "No projects found in binlog",
-                    availableProjects = evaluations.Select(e => e.Name ?? Path.GetFileNameWithoutExtension(e.ProjectFile ?? "")).Distinct().Take(20).ToList()
+                    availableProjects = available.Distinct().Where(n => n.Length > 0).Take(20).ToList()
                 };
             }
 
-            var projectName = targetProject.Value.name;
-            var projectFile = targetProject.Value.file;
+            var eval = index.Evaluations[evalIndex];
 
-            // 1. Collect final property values for this project
-            var projectProperties = properties
-                .Where(p => MatchesProject(p, projectName, projectFile))
-                .ToList();
+            var finalProperties = BuildFinalPropertyValues(index, eval);
+            var itemGroups = BuildEvalItemGroups(index, eval, includeItemMetadata, maxItemsPerType);
+            var projectImports = CollectEvalImports(index, evalIndex);
+            var propertyConflicts = DetectEvalPropertyConflicts(index, eval);
 
-            var finalProperties = GetFinalPropertyValues(projectProperties);
+            var propDict = finalProperties.ToDictionary(p => p.name, p => p.value, StringComparer.OrdinalIgnoreCase);
+            var metadata = BuildEvalProjectMetadata(propDict, evalName, evalFile);
 
-            // 2. Collect items for this project
-            var projectItems = addItems
-                .Where(a => MatchesProject(a, projectName, projectFile))
-                .ToList();
-
-            var itemGroups = GetItemGroups(projectItems, includeItemMetadata, maxItemsPerType);
-
-            // 3. Collect import chain for this project
-            var projectImports = GetProjectImports(imports, evaluations, projectName, projectFile);
-
-            // 4. Detect property conflicts (properties set multiple times with different values)
-            var propertyConflicts = DetectPropertyConflicts(projectProperties);
-
-            // 5. Build project metadata
-            var metadata = BuildProjectMetadata(finalProperties, projectName, projectFile);
-
-            // 6. Filter properties based on includeAllProperties flag
             var outputProperties = includeAllProperties
                 ? finalProperties.OrderBy(p => p.name).ToList()
-                : GetImportantProperties(finalProperties);
+                : GetImportantEvalProperties(finalProperties);
 
-            // 7. Categorize properties
-            var categorizedProperties = CategorizeProperties(outputProperties);
+            var categorizedProperties = CategorizeEvalProperties(outputProperties);
 
-            return new
+            return (object)new
             {
                 file = binlogPath,
-                project = new
-                {
-                    name = projectName,
-                    projectFile,
-                    metadata
-                },
+                project = new { name = evalName, projectFile = evalFile, metadata },
                 summary = new
                 {
                     totalProperties = finalProperties.Count,
@@ -125,237 +76,174 @@ public static partial class BinlogTools
                     shownCount = g.ShownCount,
                     items = g.Items
                 }).ToList(),
-                imports = projectImports.Select(i => new
+                imports = projectImports.Select(imp => new
                 {
-                    file = Path.GetFileName(i.file),
-                    fullPath = TruncateValue(i.file, 120),
-                    type = i.type,
-                    order = i.order
+                    file = Path.GetFileName(imp.file),
+                    fullPath = TruncateValue(imp.file, 120),
+                    type = imp.type,
+                    order = imp.order
                 }).ToList(),
                 conflicts = propertyConflicts.Count > 0 ? propertyConflicts : null
             };
         });
     }
 
-    private static (string name, string? file)? DetermineTargetProject(
-        List<ProjectEvaluation> evaluations,
-        List<Project> projects,
-        string? projectFilter)
+    private static (int Index, string Name, string? File) FindTargetEvaluation(BinlogIndex index, string? filter)
     {
-        // If filter specified, find matching project
-        if (!string.IsNullOrEmpty(projectFilter))
-        {
-            // Try evaluations first (contains evaluation-time data)
-            var matchingEval = evaluations.FirstOrDefault(e =>
-                (e.Name?.Contains(projectFilter, StringComparison.OrdinalIgnoreCase) == true) ||
-                (e.ProjectFile?.Contains(projectFilter, StringComparison.OrdinalIgnoreCase) == true));
+        if (index.Evaluations.Count == 0)
+            return (-1, "", null);
 
-            if (matchingEval != null)
+        if (!string.IsNullOrEmpty(filter))
+        {
+            for (long i = 0; i < index.Evaluations.Count; i++)
             {
-                return (matchingEval.Name ?? Path.GetFileNameWithoutExtension(matchingEval.ProjectFile ?? "Unknown"),
-                        matchingEval.ProjectFile);
+                var eval = index.Evaluations[i];
+                var file = index.GetString(eval.ProjectFileId);
+                var name = string.IsNullOrEmpty(file) ? "" : Path.GetFileNameWithoutExtension(file);
+                if ((name?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true) ||
+                    (file?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true))
+                    return ((int)i, name ?? "", file);
             }
+            return (-1, "", null);
+        }
 
-            // Try projects
-            var matchingProject = projects.FirstOrDefault(p =>
-                (p.Name?.Contains(projectFilter, StringComparison.OrdinalIgnoreCase) == true) ||
-                (p.ProjectFile?.Contains(projectFilter, StringComparison.OrdinalIgnoreCase) == true));
+        var first = index.Evaluations[0];
+        var firstFile = index.GetString(first.ProjectFileId);
+        return (0, string.IsNullOrEmpty(firstFile) ? "" : Path.GetFileNameWithoutExtension(firstFile) ?? "", firstFile);
+    }
 
-            if (matchingProject != null)
+    private static List<(string name, string? value, string? source)> BuildFinalPropertyValues(BinlogIndex index, EvaluationRecord eval)
+    {
+        // Take final value = highest Sequence per name within the evaluation range
+        var latest = new Dictionary<int, (int ValueId, int Scope, int Sequence)>();
+        var end = eval.PropertyStart + eval.PropertyCount;
+        for (var i = eval.PropertyStart; i < end; i++)
+        {
+            var p = index.Properties[i];
+            if (!latest.TryGetValue(p.NameId, out var ex) || p.Sequence > ex.Sequence)
+                latest[p.NameId] = (p.ValueId, p.Scope, p.Sequence);
+        }
+
+        return latest.Select<KeyValuePair<int, (int ValueId, int Scope, int Sequence)>, (string name, string? value, string? source)>(kv =>
+        {
+            var name = index.GetString(kv.Key) ?? "";
+            var value = index.GetString(kv.Value.ValueId);
+            var targetName = index.GetTargetName(kv.Value.Scope);
+            string? context = targetName != null ? $"Target: {targetName}" : "Project evaluation";
+            return (name, value, context);
+        }).ToList();
+    }
+
+    private static List<EvalItemGroupInfo> BuildEvalItemGroups(BinlogIndex index, EvaluationRecord eval, bool includeMetadata, int maxItemsPerType)
+    {
+        var byType = new Dictionary<int, List<long>>();
+        var end = eval.ItemStart + eval.ItemCount;
+        for (var i = eval.ItemStart; i < end; i++)
+        {
+            var item = index.Items[i];
+            if (!byType.TryGetValue(item.ItemTypeId, out var list))
             {
-                return (matchingProject.Name ?? Path.GetFileNameWithoutExtension(matchingProject.ProjectFile ?? "Unknown"),
-                        matchingProject.ProjectFile);
+                list = [];
+                byType[item.ItemTypeId] = list;
             }
-
-            return null;
+            list.Add(i);
         }
 
-        // No filter - return first/main project
-        // Prefer evaluations as they have evaluation-time data
-        var firstEval = evaluations.FirstOrDefault();
-        if (firstEval != null)
+        return byType.Select(kv =>
         {
-            return (firstEval.Name ?? Path.GetFileNameWithoutExtension(firstEval.ProjectFile ?? "Unknown"),
-                    firstEval.ProjectFile);
-        }
+            var typeName = index.GetString(kv.Key) ?? "";
+            var allSpecs = kv.Value
+                .Select(row => index.GetString(index.Items[row].SpecId))
+                .Where(s => s != null)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-        var firstProject = projects.FirstOrDefault();
-        if (firstProject != null)
-        {
-            return (firstProject.Name ?? Path.GetFileNameWithoutExtension(firstProject.ProjectFile ?? "Unknown"),
-                    firstProject.ProjectFile);
-        }
-
-        return null;
-    }
-
-    private static bool MatchesProject(BaseNode node, string projectName, string? projectFile)
-    {
-        var nodeProjName = GetProjectName(node);
-        var nodeProjFile = GetProjectFile(node);
-
-        // Match by name or file path
-        if (nodeProjName?.Equals(projectName, StringComparison.OrdinalIgnoreCase) == true)
-            return true;
-
-        if (projectFile != null && nodeProjFile?.Equals(projectFile, StringComparison.OrdinalIgnoreCase) == true)
-            return true;
-
-        // Also match if project name is contained (for multi-targeting like "MyProject (net8.0)")
-        if (nodeProjName?.Contains(projectName, StringComparison.OrdinalIgnoreCase) == true)
-            return true;
-
-        return false;
-    }
-
-    private static List<(string name, string? value, string? source)> GetFinalPropertyValues(List<Property> properties)
-    {
-        // Group by property name and take the last value (final evaluated value)
-        var grouped = properties
-            .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(g =>
+            object items;
+            if (includeMetadata)
             {
-                var last = g.Last();
-                var source = GetPropertyOriginInfo(last);
-                return (name: g.Key, value: (string?)last.Value, source: source.context);
-            })
-            .ToList();
-
-        return grouped;
-    }
-
-    private static List<ItemGroupInfo> GetItemGroups(List<AddItem> addItems, bool includeMetadata, int maxItemsPerType)
-    {
-        var grouped = addItems
-            .GroupBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(g =>
-            {
-                var allItems = g.SelectMany(a => a.Children.OfType<Item>()).ToList();
-                var distinctItems = allItems
-                    .Select(i => i.Text)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                items = kv.Value
+                    .DistinctBy(row => index.GetString(index.Items[row].SpecId), StringComparer.OrdinalIgnoreCase)
+                    .Take(maxItemsPerType)
+                    .Select(row =>
+                    {
+                        var meta = CollectItemMetadataDict(index, row);
+                        return (object)new { include = index.GetString(index.Items[row].SpecId), metadata = meta };
+                    })
                     .ToList();
+            }
+            else
+            {
+                items = allSpecs.Take(maxItemsPerType).ToList();
+            }
 
-                object items;
-                if (includeMetadata)
-                {
-                    items = allItems
-                        .DistinctBy(i => i.Text, StringComparer.OrdinalIgnoreCase)
-                        .Take(maxItemsPerType)
-                        .Select(i => new
-                        {
-                            include = i.Text,
-                            metadata = GetItemMetadataDict(i)
-                        })
-                        .ToList();
-                }
-                else
-                {
-                    items = distinctItems.Take(maxItemsPerType).ToList();
-                }
-
-                return new ItemGroupInfo
-                {
-                    ItemType = g.Key,
-                    TotalCount = distinctItems.Count,
-                    ShownCount = Math.Min(distinctItems.Count, maxItemsPerType),
-                    Items = items
-                };
-            })
-            .OrderByDescending(x => x.TotalCount)
-            .ToList();
-
-        return grouped;
+            return new EvalItemGroupInfo
+            {
+                ItemType = typeName,
+                TotalCount = allSpecs.Count,
+                ShownCount = Math.Min(allSpecs.Count, maxItemsPerType),
+                Items = items
+            };
+        })
+        .OrderByDescending(g => g.TotalCount)
+        .ToList();
     }
 
-    private class ItemGroupInfo
-    {
-        public required string ItemType { get; set; }
-        public int TotalCount { get; set; }
-        public int ShownCount { get; set; }
-        public required object Items { get; set; }
-    }
-
-    private static List<(string file, string type, int order)> GetProjectImports(
-        List<Import> imports,
-        List<ProjectEvaluation> evaluations,
-        string projectName,
-        string? projectFile)
+    private static List<(string file, string type, int order)> CollectEvalImports(BinlogIndex index, int evalIndex)
     {
         var result = new List<(string file, string type, int order)>();
-        var order = 0;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var order = 0;
+        var evalScopeValue = ScopeHandle.Create(ScopeKind.Evaluation, evalIndex).Value;
 
-        // Get imports from both Import nodes and ProjectEvaluation children
-        var allImports = imports
-            .Where(i => MatchesProject(i, projectName, projectFile))
-            .ToList();
-
-        // Also check evaluation children
-        foreach (var eval in evaluations)
+        for (long i = 0; i < index.Imports.Count; i++)
         {
-            var evalName = eval.Name ?? Path.GetFileNameWithoutExtension(eval.ProjectFile ?? "");
-            if (!evalName.Equals(projectName, StringComparison.OrdinalIgnoreCase) &&
-                eval.ProjectFile?.Equals(projectFile, StringComparison.OrdinalIgnoreCase) != true)
-                continue;
+            var imp = index.Imports[i];
+            if (imp.Scope != evalScopeValue) continue;
 
-            foreach (var child in eval.Children)
-            {
-                if (child is Import import)
-                {
-                    allImports.Add(import);
-                }
-            }
+            var importedFile = index.GetString(imp.ImportedFileId);
+            if (string.IsNullOrEmpty(importedFile) || !seen.Add(importedFile)) continue;
+
+            result.Add((importedFile, importedFile.DetermineImportType(), ++order));
         }
 
-        foreach (var import in allImports)
-        {
-            var importedFile = import.ProjectFilePath ?? import.ImportedProjectFilePath ?? "";
-            if (string.IsNullOrEmpty(importedFile) || seen.Contains(importedFile))
-                continue;
-
-            seen.Add(importedFile);
-            var importType = importedFile.DetermineImportType();
-            result.Add((importedFile, importType, ++order));
-        }
-
-        return result.OrderBy(r => r.order).ToList();
+        return result;
     }
 
-    private static List<object> DetectPropertyConflicts(List<Property> properties)
+    private static List<object> DetectEvalPropertyConflicts(BinlogIndex index, EvaluationRecord eval)
     {
-        // Find properties that were set multiple times with different values
-        var conflicts = properties
-            .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
-            .Where(g => g.Select(p => p.Value).Distinct().Count() > 1)
-            .Select(g =>
+        var valuesByName = new Dictionary<int, List<string?>>();
+        var end = eval.PropertyStart + eval.PropertyCount;
+        for (var i = eval.PropertyStart; i < end; i++)
+        {
+            var p = index.Properties[i];
+            if (!valuesByName.TryGetValue(p.NameId, out var vals))
             {
-                var assignments = g.ToList();
-                var values = assignments.Select(p => p.Value).Distinct().ToList();
+                vals = [];
+                valuesByName[p.NameId] = vals;
+            }
+            vals.Add(index.GetString(p.ValueId));
+        }
 
-                return new
+        return valuesByName
+            .Where(kv => kv.Value.Distinct().Count() > 1)
+            .Select(kv =>
+            {
+                var distinct = kv.Value.Distinct().ToList();
+                return (object)new
                 {
-                    property = g.Key,
-                    valueCount = values.Count,
-                    finalValue = assignments.Last().Value,
-                    values = values.Select(v => TruncateValue(v, 80)).ToList()
+                    property = index.GetString(kv.Key) ?? "",
+                    valueCount = distinct.Count,
+                    finalValue = kv.Value.Last(),
+                    values = distinct.Select(v => TruncateValue(v, 80)).ToList()
                 };
             })
-            .OrderByDescending(c => c.valueCount)
+            .OrderByDescending(c => ((dynamic)c).valueCount)
             .Take(20)
-            .Cast<object>()
             .ToList();
-
-        return conflicts;
     }
 
-    private static object BuildProjectMetadata(
-        List<(string name, string? value, string? source)> properties,
-        string projectName,
-        string? projectFile)
+    private static object BuildEvalProjectMetadata(Dictionary<string, string?> propDict, string projectName, string? projectFile)
     {
-        var propDict = properties.ToDictionary(p => p.name, p => p.value, StringComparer.OrdinalIgnoreCase);
-
         return new
         {
             name = projectName,
@@ -374,40 +262,30 @@ public static partial class BinlogTools
         };
     }
 
-    private static List<(string name, string? value, string? source)> GetImportantProperties(
+    private class EvalItemGroupInfo
+    {
+        public required string ItemType { get; set; }
+        public int TotalCount { get; set; }
+        public int ShownCount { get; set; }
+        public required object Items { get; set; }
+    }
+
+    private static List<(string name, string? value, string? source)> GetImportantEvalProperties(
         List<(string name, string? value, string? source)> properties)
     {
-        // Categories of important properties
         var importantNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            // Project identity
             "AssemblyName", "RootNamespace", "ProjectGuid",
-
-            // Framework/SDK
             "TargetFramework", "TargetFrameworks", "RuntimeIdentifier", "RuntimeIdentifiers",
             "UsingMicrosoftNETSdk", "MSBuildProjectExtension",
-
-            // Build configuration
             "Configuration", "Platform", "OutputType",
             "OutputPath", "IntermediateOutputPath", "BaseOutputPath", "BaseIntermediateOutputPath",
-
-            // Versioning
             "Version", "AssemblyVersion", "FileVersion", "PackageVersion", "InformationalVersion",
-
-            // C# settings
             "LangVersion", "Nullable", "ImplicitUsings", "EnableDefaultItems",
             "TreatWarningsAsErrors", "WarningLevel", "NoWarn",
-
-            // NuGet
             "PackageId", "IsPackable", "GeneratePackageOnBuild",
-
-            // Publishing
             "PublishDir", "SelfContained", "PublishSingleFile", "PublishTrimmed",
-
-            // References
             "EnableDefaultCompileItems", "EnableDefaultNoneItems",
-
-            // Common paths
             "MSBuildProjectDirectory", "MSBuildProjectFile", "MSBuildThisFileDirectory"
         };
 
@@ -417,68 +295,31 @@ public static partial class BinlogTools
             .ToList();
     }
 
-    private static object CategorizeProperties(List<(string name, string? value, string? source)> properties)
+    private static object CategorizeEvalProperties(List<(string name, string? value, string? source)> properties)
     {
         var categories = new Dictionary<string, List<object>>
         {
-            ["identity"] = [],
-            ["framework"] = [],
-            ["build"] = [],
-            ["versioning"] = [],
-            ["csharp"] = [],
-            ["nuget"] = [],
-            ["paths"] = [],
-            ["other"] = []
+            ["identity"] = [], ["framework"] = [], ["build"] = [], ["versioning"] = [],
+            ["csharp"] = [], ["nuget"] = [], ["paths"] = [], ["other"] = []
         };
 
         var categoryMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            // Identity
-            ["AssemblyName"] = "identity",
-            ["RootNamespace"] = "identity",
-            ["ProjectGuid"] = "identity",
-
-            // Framework
-            ["TargetFramework"] = "framework",
-            ["TargetFrameworks"] = "framework",
-            ["RuntimeIdentifier"] = "framework",
-            ["RuntimeIdentifiers"] = "framework",
+            ["AssemblyName"] = "identity", ["RootNamespace"] = "identity", ["ProjectGuid"] = "identity",
+            ["TargetFramework"] = "framework", ["TargetFrameworks"] = "framework",
+            ["RuntimeIdentifier"] = "framework", ["RuntimeIdentifiers"] = "framework",
             ["UsingMicrosoftNETSdk"] = "framework",
-
-            // Build
-            ["Configuration"] = "build",
-            ["Platform"] = "build",
-            ["OutputType"] = "build",
-            ["OutputPath"] = "build",
-            ["IntermediateOutputPath"] = "build",
-            ["BaseOutputPath"] = "build",
-            ["BaseIntermediateOutputPath"] = "build",
-
-            // Versioning
-            ["Version"] = "versioning",
-            ["AssemblyVersion"] = "versioning",
-            ["FileVersion"] = "versioning",
-            ["PackageVersion"] = "versioning",
+            ["Configuration"] = "build", ["Platform"] = "build", ["OutputType"] = "build",
+            ["OutputPath"] = "build", ["IntermediateOutputPath"] = "build",
+            ["BaseOutputPath"] = "build", ["BaseIntermediateOutputPath"] = "build",
+            ["Version"] = "versioning", ["AssemblyVersion"] = "versioning",
+            ["FileVersion"] = "versioning", ["PackageVersion"] = "versioning",
             ["InformationalVersion"] = "versioning",
-
-            // C#
-            ["LangVersion"] = "csharp",
-            ["Nullable"] = "csharp",
-            ["ImplicitUsings"] = "csharp",
-            ["TreatWarningsAsErrors"] = "csharp",
-            ["WarningLevel"] = "csharp",
-            ["NoWarn"] = "csharp",
-
-            // NuGet
-            ["PackageId"] = "nuget",
-            ["IsPackable"] = "nuget",
-            ["GeneratePackageOnBuild"] = "nuget",
-
-            // Paths
-            ["MSBuildProjectDirectory"] = "paths",
-            ["MSBuildProjectFile"] = "paths",
-            ["MSBuildThisFileDirectory"] = "paths",
-            ["PublishDir"] = "paths"
+            ["LangVersion"] = "csharp", ["Nullable"] = "csharp", ["ImplicitUsings"] = "csharp",
+            ["TreatWarningsAsErrors"] = "csharp", ["WarningLevel"] = "csharp", ["NoWarn"] = "csharp",
+            ["PackageId"] = "nuget", ["IsPackable"] = "nuget", ["GeneratePackageOnBuild"] = "nuget",
+            ["MSBuildProjectDirectory"] = "paths", ["MSBuildProjectFile"] = "paths",
+            ["MSBuildThisFileDirectory"] = "paths", ["PublishDir"] = "paths"
         };
 
         foreach (var prop in properties)
@@ -492,7 +333,6 @@ public static partial class BinlogTools
             });
         }
 
-        // Remove empty categories
         return categories
             .Where(kvp => kvp.Value.Count > 0)
             .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);

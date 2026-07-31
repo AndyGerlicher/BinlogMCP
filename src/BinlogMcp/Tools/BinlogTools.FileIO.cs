@@ -1,7 +1,6 @@
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
-using MSBuildTask = Microsoft.Build.Logging.StructuredLogger.Task;
 
 namespace BinlogMcp.Tools;
 
@@ -15,74 +14,99 @@ public static partial class BinlogTools
         [Description("Path to the binlog file")] string binlogPath,
         [Description("Minimum number of writes to consider as duplicate (default: 2)")] int minWrites = 2)
     {
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
             var fileWrites = new Dictionary<string, List<FileWriteInfo>>(StringComparer.OrdinalIgnoreCase);
-            var messages = new List<Message>();
-            var tasks = new List<MSBuildTask>();
 
-            build.VisitAllChildren<BaseNode>(node =>
+            // Resolve "DestinationFiles" string id once to avoid per-item GetString calls.
+            int destFilesId = -1;
+            for (var s = 0; s < index.StringCount; s++)
             {
-                switch (node)
+                var str = index.GetString(s);
+                if (string.Equals(str, "DestinationFiles", StringComparison.OrdinalIgnoreCase))
                 {
-                    case Message m:
-                        messages.Add(m);
-                        break;
-                    case MSBuildTask t:
-                        tasks.Add(t);
-                        break;
-                }
-            });
-
-            // Analyze Copy task outputs
-            foreach (var task in tasks.Where(t => t.Name.Equals("Copy", StringComparison.OrdinalIgnoreCase)))
-            {
-                foreach (var child in task.Children)
-                {
-                    if (child is Folder folder && folder.Name.Equals("DestinationFiles", StringComparison.OrdinalIgnoreCase))
-                    {
-                        foreach (var item in folder.Children.OfType<Item>())
-                        {
-                            RecordFileWrite(fileWrites, item.Text, task.Name, GetProjectName(task), task.StartTime);
-                        }
-                    }
-                    else if (child is Parameter param && param.Name.Equals("DestinationFiles", StringComparison.OrdinalIgnoreCase))
-                    {
-                        foreach (var item in param.Children.OfType<Item>())
-                        {
-                            RecordFileWrite(fileWrites, item.Text, task.Name, GetProjectName(task), task.StartTime);
-                        }
-                    }
+                    destFilesId = s;
+                    break;
                 }
             }
 
-            // Analyze other file-writing tasks
-            var fileWritingTasks = new[] { "WriteLinesToFile", "Touch", "Move", "Csc", "Vbc", "Fsc" };
-            foreach (var task in tasks.Where(t => fileWritingTasks.Contains(t.Name, StringComparer.OrdinalIgnoreCase)))
+            // Resolve "Copy" task name id.
+            int copyTaskNameId = -1;
+            for (var s = 0; s < index.StringCount; s++)
             {
-                var outputValue = GetFirstParameterValue(task, "File", "OutputAssembly", "DestinationFile");
-                if (!string.IsNullOrEmpty(outputValue))
+                var str = index.GetString(s);
+                if (string.Equals(str, "Copy", StringComparison.OrdinalIgnoreCase))
                 {
-                    RecordFileWrite(fileWrites, outputValue, task.Name, GetProjectName(task), task.StartTime);
+                    copyTaskNameId = s;
+                    break;
                 }
             }
 
-            // Look for "Copying file" messages as a fallback
-            foreach (var msg in messages.Where(m => m.Text != null && m.Text.Contains("Copying file", StringComparison.OrdinalIgnoreCase)))
+            // Scan items for Copy task DestinationFiles inputs.
+            if (destFilesId >= 0 && copyTaskNameId >= 0)
             {
-                var text = msg.Text!;
-                var toIndex = text.LastIndexOf(" to ", StringComparison.OrdinalIgnoreCase);
-                if (toIndex > 0)
+                for (long i = 0; i < index.Items.Count; i++)
                 {
-                    var destPath = text.Substring(toIndex + 4).Trim().Trim('"', '.');
+                    var item = index.Items[i];
+                    if (item.Source != ItemSourceKind.TaskInput) continue;
+                    if (item.ParameterNameId != destFilesId) continue;
+
+                    var taskIdx = index.ResolveTaskIndex(item.Scope);
+                    if (taskIdx < 0) continue;
+                    var task = index.Tasks[taskIdx];
+                    if (task.NameId != copyTaskNameId) continue;
+
+                    var dest = index.GetString(item.SpecId);
+                    var projectName = index.GetProjectName(item.Scope);
+                    var timestamp = BinlogIndexQuery.ToDateTime(task.StartTicks);
+                    RecordFileWrite(fileWrites, dest, "Copy", projectName, timestamp);
+                }
+            }
+
+            // Also look for other file-writing tasks by structured items.
+            var fileWritingTaskNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "WriteLinesToFile", "Touch", "Move", "Csc", "Vbc", "Fsc" };
+            var outputParamNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "File", "OutputAssembly", "DestinationFile" };
+
+            for (long i = 0; i < index.Items.Count; i++)
+            {
+                var item = index.Items[i];
+                if (item.Source != ItemSourceKind.TaskInput && item.Source != ItemSourceKind.TaskOutput) continue;
+
+                var paramName = index.GetString(item.ParameterNameId);
+                if (paramName == null || !outputParamNames.Contains(paramName)) continue;
+
+                var taskIdx = index.ResolveTaskIndex(item.Scope);
+                if (taskIdx < 0) continue;
+
+                var taskName = index.GetString(index.Tasks[taskIdx].NameId);
+                if (taskName == null || !fileWritingTaskNames.Contains(taskName)) continue;
+
+                var dest = index.GetString(item.SpecId);
+                var projectName = index.GetProjectName(item.Scope);
+                var timestamp = BinlogIndexQuery.ToDateTime(index.Tasks[taskIdx].StartTicks);
+                RecordFileWrite(fileWrites, dest, taskName, projectName, timestamp);
+            }
+
+            // Message-based fallback via BinlogSearch (only if structured data found nothing useful).
+            if (fileWrites.Count == 0)
+            {
+                var matches = BinlogSearch.MatchStrings(index, "Copying file");
+                for (long row = 0; row < index.MessageCount; row++)
+                {
+                    if (!BinlogSearch.IsMatch(index, matches, row)) continue;
+                    var text = index.FormatMessage(row);
+                    if (text == null) continue;
+                    var toIndex = text.LastIndexOf(" to ", StringComparison.OrdinalIgnoreCase);
+                    if (toIndex <= 0) continue;
+                    var destPath = text[(toIndex + 4)..].Trim().Trim('"', '.');
                     if (!string.IsNullOrEmpty(destPath))
-                    {
-                        RecordFileWrite(fileWrites, destPath, "Copy", GetProjectName(msg), msg.Timestamp);
-                    }
+                        RecordFileWrite(fileWrites, destPath, "Copy", index.GetProjectName(index.MessageScopes[row]),
+                            BinlogIndexQuery.ToDateTime(index.MessageTimestamps[row]));
                 }
             }
 
-            // Filter to duplicates and format output
             var duplicates = fileWrites
                 .Where(kv => kv.Value.Count >= minWrites)
                 .OrderByDescending(kv => kv.Value.Count)
@@ -103,7 +127,6 @@ public static partial class BinlogTools
                 })
                 .ToList();
 
-            // Categorize by type
             var byExtension = duplicates
                 .GroupBy(d => Path.GetExtension(d.file)?.ToLowerInvariant() ?? "")
                 .Select(g => new
@@ -115,7 +138,6 @@ public static partial class BinlogTools
                 .OrderByDescending(x => x.totalWrites)
                 .ToList();
 
-            // Calculate waste
             var totalWrites = duplicates.Sum(d => d.writeCount);
             var uniqueFiles = duplicates.Count;
             var wastedWrites = totalWrites - uniqueFiles;
@@ -170,115 +192,84 @@ public static partial class BinlogTools
         [Description("Path to the binlog file")] string binlogPath,
         [Description("Minimum access count to include (default: 2)")] int minAccess = 2)
     {
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            var messages = new List<Message>();
-            var tasks = new List<MSBuildTask>();
-            var addItems = new List<AddItem>();
-
-            build.VisitAllChildren<BaseNode>(node =>
-            {
-                switch (node)
-                {
-                    case Message m:
-                        messages.Add(m);
-                        break;
-                    case MSBuildTask t:
-                        tasks.Add(t);
-                        break;
-                    case AddItem a:
-                        addItems.Add(a);
-                        break;
-                }
-            });
-
-            // Track file accesses
             var fileAccesses = new Dictionary<string, FileAccessInfo>(StringComparer.OrdinalIgnoreCase);
 
-            // Analyze Csc/Vbc/Fsc source file reads
-            foreach (var task in tasks.Where(t => t.Name is "Csc" or "Vbc" or "Fsc"))
+            // Resolve parameter name ids we care about once.
+            int sourcesId = -1, referencesId = -1, sourceFilesId = -1, fileParamId = -1, compileTypeId = -1, referenceTypeId = -1;
+            for (var s = 0; s < index.StringCount; s++)
             {
-                var sources = GetParameterValues(task, "Sources");
-                var projectName = GetProjectName(task);
-                foreach (var source in sources)
-                {
-                    if (!string.IsNullOrEmpty(source))
-                        RecordFileAccess(fileAccesses, source, "Compile", task.Name, projectName);
-                }
-
-                var references = GetParameterValues(task, "References");
-                foreach (var reference in references)
-                {
-                    if (!string.IsNullOrEmpty(reference))
-                        RecordFileAccess(fileAccesses, reference, "Reference", task.Name, projectName);
-                }
+                var str = index.GetString(s);
+                if (str == null) continue;
+                if (string.Equals(str, "Sources", StringComparison.OrdinalIgnoreCase)) sourcesId = s;
+                else if (string.Equals(str, "References", StringComparison.OrdinalIgnoreCase)) referencesId = s;
+                else if (string.Equals(str, "SourceFiles", StringComparison.OrdinalIgnoreCase)) sourceFilesId = s;
+                else if (string.Equals(str, "File", StringComparison.OrdinalIgnoreCase)) fileParamId = s;
+                else if (string.Equals(str, "Compile", StringComparison.OrdinalIgnoreCase)) compileTypeId = s;
+                else if (string.Equals(str, "Reference", StringComparison.OrdinalIgnoreCase)) referenceTypeId = s;
             }
 
-            // Analyze Copy task source files
-            foreach (var task in tasks.Where(t => t.Name.Equals("Copy", StringComparison.OrdinalIgnoreCase)))
+            var compilerNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Csc", "Vbc", "Fsc" };
+            var copyName = "Copy";
+            var readLinesName = "ReadLinesFromFile";
+
+            for (long i = 0; i < index.Items.Count; i++)
             {
-                var sourceFiles = GetParameterValues(task, "SourceFiles");
-                var projectName = GetProjectName(task);
-                foreach (var source in sourceFiles)
+                var item = index.Items[i];
+
+                // Evaluation Compile items
+                if (item.Source == ItemSourceKind.Evaluation && item.ItemTypeId == compileTypeId)
                 {
-                    if (!string.IsNullOrEmpty(source))
-                        RecordFileAccess(fileAccesses, source, "Copy", task.Name, projectName);
+                    var spec = index.GetString(item.SpecId);
+                    var projectName = index.GetProjectName(item.Scope);
+                    RecordFileAccess(fileAccesses, spec, "Compile", "MSBuild", projectName);
+                    continue;
                 }
-            }
 
-            // Analyze ReadLinesFromFile task
-            foreach (var task in tasks.Where(t => t.Name.Equals("ReadLinesFromFile", StringComparison.OrdinalIgnoreCase)))
-            {
-                var file = GetParameterValue(task, "File");
-                var projectName = GetProjectName(task);
-                if (!string.IsNullOrEmpty(file))
-                    RecordFileAccess(fileAccesses, file, "Read", task.Name, projectName);
-            }
-
-            // Track Compile items from AddItem operations
-            foreach (var addItem in addItems.Where(a => a.Name.Equals("Compile", StringComparison.OrdinalIgnoreCase)))
-            {
-                var projectName = GetProjectName(addItem);
-                foreach (var item in addItem.Children.OfType<Item>())
+                // Evaluation Reference items -> HintPath
+                if (item.Source == ItemSourceKind.Evaluation && item.ItemTypeId == referenceTypeId)
                 {
-                    if (!string.IsNullOrEmpty(item.Text))
-                        RecordFileAccess(fileAccesses, item.Text, "Compile", "MSBuild", projectName);
-                }
-            }
-
-            // Track Reference items
-            foreach (var addItem in addItems.Where(a => a.Name.Equals("Reference", StringComparison.OrdinalIgnoreCase)))
-            {
-                var projectName = GetProjectName(addItem);
-                foreach (var item in addItem.Children.OfType<Item>())
-                {
-                    var hintPath = item.Children.OfType<Metadata>()
-                        .FirstOrDefault(m => m.Name.Equals("HintPath", StringComparison.OrdinalIgnoreCase))?.Value;
+                    var hintPath = index.GetItemMetadata(i, "HintPath");
                     if (!string.IsNullOrEmpty(hintPath))
+                    {
+                        var projectName = index.GetProjectName(item.Scope);
                         RecordFileAccess(fileAccesses, hintPath, "Reference", "MSBuild", projectName);
+                    }
+                    continue;
                 }
-            }
 
-            // Look for file read messages
-            foreach (var msg in messages.Where(m => m.Text != null))
-            {
-                var text = msg.Text!;
-                if (text.Contains("Reading", StringComparison.OrdinalIgnoreCase) ||
-                    text.Contains("Loading", StringComparison.OrdinalIgnoreCase))
+                if (item.Source != ItemSourceKind.TaskInput) continue;
+
+                var taskIdx = index.ResolveTaskIndex(item.Scope);
+                if (taskIdx < 0) continue;
+                var taskName = index.GetString(index.Tasks[taskIdx].NameId);
+                if (taskName == null) continue;
+
+                var projectNameTask = index.GetProjectName(item.Scope);
+
+                if (compilerNames.Contains(taskName))
                 {
-                    var projectName = GetProjectName(msg);
-                    if (TryExtractFilePath(text, out var filePath))
-                        RecordFileAccess(fileAccesses, filePath, "Read", "Message", projectName);
+                    if (item.ParameterNameId == sourcesId)
+                        RecordFileAccess(fileAccesses, index.GetString(item.SpecId), "Compile", taskName, projectNameTask);
+                    else if (item.ParameterNameId == referencesId)
+                        RecordFileAccess(fileAccesses, index.GetString(item.SpecId), "Reference", taskName, projectNameTask);
+                }
+                else if (string.Equals(taskName, copyName, StringComparison.OrdinalIgnoreCase) && item.ParameterNameId == sourceFilesId)
+                {
+                    RecordFileAccess(fileAccesses, index.GetString(item.SpecId), "Copy", taskName, projectNameTask);
+                }
+                else if (string.Equals(taskName, readLinesName, StringComparison.OrdinalIgnoreCase) && item.ParameterNameId == fileParamId)
+                {
+                    RecordFileAccess(fileAccesses, index.GetString(item.SpecId), "Read", taskName, projectNameTask);
                 }
             }
 
-            // Filter and analyze
             var frequentlyAccessed = fileAccesses.Values
                 .Where(f => f.AccessCount >= minAccess)
                 .OrderByDescending(f => f.AccessCount)
                 .ToList();
 
-            // Categorize by access type
             var byAccessType = frequentlyAccessed
                 .SelectMany(f => f.AccessTypes.Select(at => new { File = f, Type = at }))
                 .GroupBy(x => x.Type)
@@ -291,7 +282,6 @@ public static partial class BinlogTools
                 .OrderByDescending(x => x.totalAccesses)
                 .ToList();
 
-            // Find shared files (accessed by multiple projects)
             var sharedFiles = frequentlyAccessed
                 .Where(f => f.Projects.Count > 1)
                 .OrderByDescending(f => f.Projects.Count)
@@ -308,7 +298,6 @@ public static partial class BinlogTools
                 })
                 .ToList();
 
-            // Identify caching opportunities (same file read multiple times)
             var cachingOpportunities = frequentlyAccessed
                 .Where(f => f.AccessCount >= 3)
                 .OrderByDescending(f => f.AccessCount)
@@ -324,7 +313,6 @@ public static partial class BinlogTools
                 })
                 .ToList();
 
-            // Group by file extension
             var byExtension = frequentlyAccessed
                 .GroupBy(f => Path.GetExtension(f.FilePath)?.ToLowerInvariant() ?? "unknown")
                 .Select(g => new
@@ -338,7 +326,6 @@ public static partial class BinlogTools
                 .Take(15)
                 .ToList();
 
-            // Hot files (most accessed)
             var hotFiles = frequentlyAccessed
                 .Take(30)
                 .Select(f => new
@@ -374,7 +361,7 @@ public static partial class BinlogTools
 
     private static void RecordFileAccess(
         Dictionary<string, FileAccessInfo> accesses,
-        string filePath,
+        string? filePath,
         string accessType,
         string taskName,
         string? projectName)
@@ -404,30 +391,6 @@ public static partial class BinlogTools
             info.Tasks.Add(taskName);
         if (!string.IsNullOrEmpty(projectName) && !info.Projects.Contains(projectName))
             info.Projects.Add(projectName);
-    }
-
-    private static bool TryExtractFilePath(string text, out string filePath)
-    {
-        filePath = "";
-
-        var patterns = new[]
-        {
-            @"(?:Reading|Loading|Opening)\s+(?:file\s+)?['""]?([A-Za-z]:\\[^'""]+|/[^'""]+)",
-            @"from\s+['""]?([A-Za-z]:\\[^'""]+\.(?:dll|exe|cs|vb|fs|xml|json|config))",
-            @"['""]([A-Za-z]:\\[^'""]+\.(?:dll|exe|cs|vb|fs|xml|json|config))['""]"
-        };
-
-        foreach (var pattern in patterns)
-        {
-            var match = System.Text.RegularExpressions.Regex.Match(text, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (match.Success && match.Groups.Count > 1)
-            {
-                filePath = match.Groups[1].Value.Trim();
-                return !string.IsNullOrEmpty(filePath);
-            }
-        }
-
-        return false;
     }
 
     private static string GetCachingRecommendation(FileAccessInfo info)

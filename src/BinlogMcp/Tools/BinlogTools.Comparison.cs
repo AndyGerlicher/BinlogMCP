@@ -1,4 +1,4 @@
-using Microsoft.Build.Logging.StructuredLogger;
+﻿using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 
@@ -17,73 +17,58 @@ public static partial class BinlogTools
 
         return ExecuteBinlogComparisonWithFormat(baselinePath, comparisonPath, outputFormat, "Build Comparison", (baseline, comparison) =>
         {
-            // Collect data from both builds
-            var baselineData = CollectBuildData(baseline);
-            var comparisonData = CollectBuildData(comparison);
+            var baselineDiags = CollectDiagsForComparison(baseline);
+            var comparisonDiags = CollectDiagsForComparison(comparison);
 
-            var baselineDurationMs = GetDurationMs(baseline.StartTime, baseline.EndTime);
-            var comparisonDurationMs = GetDurationMs(comparison.StartTime, comparison.EndTime);
+            var baselineDurationMs = BinlogIndexQuery.DurationMs(baseline.BuildStartTicks, baseline.BuildEndTicks);
+            var comparisonDurationMs = BinlogIndexQuery.DurationMs(comparison.BuildStartTicks, comparison.BuildEndTicks);
 
-            // Compare build results
             var buildComparison = new
             {
                 baseline = new
                 {
-                    succeeded = baseline.Succeeded,
-                    duration = FormatDuration(GetDuration(baseline.StartTime, baseline.EndTime)),
+                    succeeded = baseline.BuildSucceeded == 1,
+                    duration = FormatDuration(TimeSpan.FromMilliseconds(baselineDurationMs)),
                     durationMs = baselineDurationMs,
-                    errorCount = baselineData.Errors.Count,
-                    warningCount = baselineData.Warnings.Count
+                    errorCount = baselineDiags.Errors.Count,
+                    warningCount = baselineDiags.Warnings.Count
                 },
                 comparison = new
                 {
-                    succeeded = comparison.Succeeded,
-                    duration = FormatDuration(GetDuration(comparison.StartTime, comparison.EndTime)),
+                    succeeded = comparison.BuildSucceeded == 1,
+                    duration = FormatDuration(TimeSpan.FromMilliseconds(comparisonDurationMs)),
                     durationMs = comparisonDurationMs,
-                    errorCount = comparisonData.Errors.Count,
-                    warningCount = comparisonData.Warnings.Count
+                    errorCount = comparisonDiags.Errors.Count,
+                    warningCount = comparisonDiags.Warnings.Count
                 },
                 durationChange = FormatDurationChange(baselineDurationMs, comparisonDurationMs)
             };
 
-            // Compare errors
-            var baselineErrorKeys = baselineData.Errors.Select(e => $"{e.Code}:{e.File}:{e.LineNumber}").ToHashSet();
-            var comparisonErrorKeys = comparisonData.Errors.Select(e => $"{e.Code}:{e.File}:{e.LineNumber}").ToHashSet();
+            var baselineErrorKeys = baselineDiags.Errors.Select(e => $"{e.Code}:{e.File}:{e.Line}").ToHashSet();
+            var comparisonErrorKeys = comparisonDiags.Errors.Select(e => $"{e.Code}:{e.File}:{e.Line}").ToHashSet();
 
-            var newErrors = comparisonData.Errors
-                .Where(e => !baselineErrorKeys.Contains($"{e.Code}:{e.File}:{e.LineNumber}"))
-                .Select(e => new { e.Code, e.File, e.LineNumber, message = e.Text })
+            var newErrors = comparisonDiags.Errors
+                .Where(e => !baselineErrorKeys.Contains($"{e.Code}:{e.File}:{e.Line}"))
+                .Select(e => new { Code = e.Code, File = e.File, LineNumber = e.Line, message = e.Text })
+                .ToList();
+            var fixedErrors = baselineDiags.Errors
+                .Where(e => !comparisonErrorKeys.Contains($"{e.Code}:{e.File}:{e.Line}"))
+                .Select(e => new { Code = e.Code, File = e.File, LineNumber = e.Line, message = e.Text })
                 .ToList();
 
-            var fixedErrors = baselineData.Errors
-                .Where(e => !comparisonErrorKeys.Contains($"{e.Code}:{e.File}:{e.LineNumber}"))
-                .Select(e => new { e.Code, e.File, e.LineNumber, message = e.Text })
-                .ToList();
+            var baselineWarnKeys = baselineDiags.Warnings.Select(w => $"{w.Code}:{w.File}:{w.Line}").ToHashSet();
+            var comparisonWarnKeys = comparisonDiags.Warnings.Select(w => $"{w.Code}:{w.File}:{w.Line}").ToHashSet();
+            var newWarnings = comparisonDiags.Warnings
+                .Where(w => !baselineWarnKeys.Contains($"{w.Code}:{w.File}:{w.Line}"))
+                .Select(w => new { Code = w.Code, File = w.File, LineNumber = w.Line, message = w.Text })
+                .Take(20).ToList();
+            var fixedWarnings = baselineDiags.Warnings
+                .Where(w => !comparisonWarnKeys.Contains($"{w.Code}:{w.File}:{w.Line}"))
+                .Select(w => new { Code = w.Code, File = w.File, LineNumber = w.Line, message = w.Text })
+                .Take(20).ToList();
 
-            // Compare warnings
-            var baselineWarningKeys = baselineData.Warnings.Select(w => $"{w.Code}:{w.File}:{w.LineNumber}").ToHashSet();
-            var comparisonWarningKeys = comparisonData.Warnings.Select(w => $"{w.Code}:{w.File}:{w.LineNumber}").ToHashSet();
-
-            var newWarnings = comparisonData.Warnings
-                .Where(w => !baselineWarningKeys.Contains($"{w.Code}:{w.File}:{w.LineNumber}"))
-                .Select(w => new { w.Code, w.File, w.LineNumber, message = w.Text })
-                .Take(20)
-                .ToList();
-
-            var fixedWarnings = baselineData.Warnings
-                .Where(w => !comparisonWarningKeys.Contains($"{w.Code}:{w.File}:{w.LineNumber}"))
-                .Select(w => new { w.Code, w.File, w.LineNumber, message = w.Text })
-                .Take(20)
-                .ToList();
-
-            // Compare target timing (top slowdowns and speedups)
-            var baselineTargetTimes = baselineData.Targets
-                .GroupBy(t => t.Name)
-                .ToDictionary(g => g.Key, g => g.Sum(t => GetDurationMs(t.StartTime, t.EndTime)));
-
-            var comparisonTargetTimes = comparisonData.Targets
-                .GroupBy(t => t.Name)
-                .ToDictionary(g => g.Key, g => g.Sum(t => GetDurationMs(t.StartTime, t.EndTime)));
+            var baselineTargetTimes = CollectTargetTimings(baseline);
+            var comparisonTargetTimes = CollectTargetTimings(comparison);
 
             var targetChanges = comparisonTargetTimes.Keys
                 .Union(baselineTargetTimes.Keys)
@@ -101,22 +86,18 @@ public static partial class BinlogTools
                         changePercent = baseMs > 0 ? Math.Round((changeMs / baseMs) * 100, 1) : (compMs > 0 ? 100.0 : 0)
                     };
                 })
-                .Where(t => Math.Abs(t.changeMs) > 100) // Only show changes > 100ms
+                .Where(t => Math.Abs(t.changeMs) > 100)
                 .OrderByDescending(t => Math.Abs(t.changeMs))
                 .Take(15)
                 .ToList();
 
-            // Analyze build types (clean vs incremental)
-            var baselineAnalysis = AnalyzeBuildType(baselineData, baselineDurationMs);
-            var comparisonAnalysis = AnalyzeBuildType(comparisonData, comparisonDurationMs);
+            var baselineAnalysis = AnalyzeBuildTypeFromIndex(baseline);
+            var comparisonAnalysis = AnalyzeBuildTypeFromIndex(comparison);
 
             var conclusion = GenerateComparisonConclusion(
-                baselineAnalysis,
-                comparisonAnalysis,
-                baselineDurationMs,
-                comparisonDurationMs,
-                baseline.Succeeded,
-                comparison.Succeeded);
+                baselineAnalysis, comparisonAnalysis,
+                baselineDurationMs, comparisonDurationMs,
+                baseline.BuildSucceeded == 1, comparison.BuildSucceeded == 1);
 
             return new
             {
@@ -157,7 +138,7 @@ public static partial class BinlogTools
                 },
                 warnings = new
                 {
-                    newCount = comparisonData.Warnings.Count - baselineData.Warnings.Count + fixedWarnings.Count,
+                    newCount = comparisonDiags.Warnings.Count - baselineDiags.Warnings.Count + fixedWarnings.Count,
                     fixedCount = fixedWarnings.Count,
                     newWarnings,
                     fixedWarnings
@@ -168,28 +149,45 @@ public static partial class BinlogTools
         });
     }
 
-    private static BuildData CollectBuildData(Build build)
+    private sealed record DiagEntry(string? Text, string? Code, string? File, int Line);
+
+    private sealed class ComparisonDiags
     {
-        var data = new BuildData();
-        build.VisitAllChildren<BaseNode>(node =>
+        public List<DiagEntry> Errors { get; } = [];
+        public List<DiagEntry> Warnings { get; } = [];
+    }
+
+    private static ComparisonDiags CollectDiagsForComparison(BinlogIndex index)
+    {
+        var result = new ComparisonDiags();
+        for (long i = 0; i < index.Diagnostics.Count; i++)
         {
-            switch (node)
-            {
-                case Error e:
-                    data.Errors.Add(e);
-                    break;
-                case Warning w:
-                    data.Warnings.Add(w);
-                    break;
-                case Target t:
-                    data.Targets.Add(t);
-                    break;
-                case Message m:
-                    data.Messages.Add(m);
-                    break;
-            }
-        });
-        return data;
+            var d = index.Diagnostics[i];
+            var entry = new DiagEntry(
+                index.GetString(d.MessageId),
+                index.GetString(d.CodeId),
+                index.GetString(d.FileId),
+                d.LineNumber);
+            if (d.Kind == DiagnosticKind.Error)
+                result.Errors.Add(entry);
+            else
+                result.Warnings.Add(entry);
+        }
+        return result;
+    }
+
+    private static Dictionary<string, double> CollectTargetTimings(BinlogIndex index)
+    {
+        var timings = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        for (long i = 0; i < index.Targets.Count; i++)
+        {
+            var t = index.Targets[i];
+            if (t.SkipReason != TargetSkipKind.NotSkipped) continue;
+            var name = index.GetString(t.NameId);
+            if (name == null) continue;
+            timings[name] = timings.GetValueOrDefault(name) + BinlogIndexQuery.DurationMs(t.StartTicks, t.EndTicks);
+        }
+        return timings;
     }
 
     private static string FormatDurationChange(double baselineMs, double comparisonMs)
@@ -200,57 +198,59 @@ public static partial class BinlogTools
         return $"{sign}{FormatDuration(TimeSpan.FromMilliseconds(changeMs))} ({sign}{changePercent:0.#}%)";
     }
 
-    private static BuildTypeAnalysis AnalyzeBuildType(BuildData data, double durationMs)
+    private static IndexBuildTypeAnalysis AnalyzeBuildTypeFromIndex(BinlogIndex index)
     {
-        var executedTargets = data.Targets.Where(t => GetDurationMs(t.StartTime, t.EndTime) > 0).ToList();
-        var skippedTargets = data.Targets.Where(t => GetDurationMs(t.StartTime, t.EndTime) == 0).ToList();
+        var executedCount = 0;
+        var skippedCount = 0;
+        var upToDateCount = 0;
+        var compilationTargets = 0;
+        double totalExecutionMs = 0;
 
-        var totalTargets = data.Targets.Count;
-        var skippedPercent = totalTargets > 0 ? (double)skippedTargets.Count / totalTargets * 100 : 0;
-
-        // Count up-to-date messages
-        var upToDateCount = data.Messages.Count(m =>
-            m.Text != null && (
-                m.Text.Contains("Skipping target", StringComparison.OrdinalIgnoreCase) ||
-                m.Text.Contains("up-to-date", StringComparison.OrdinalIgnoreCase) ||
-                (m.Text.Contains("Building target", StringComparison.OrdinalIgnoreCase) &&
-                 m.Text.Contains("completely", StringComparison.OrdinalIgnoreCase))));
-
-        // Look at CoreCompile execution
-        var coreCompileTargets = executedTargets.Where(t =>
-            t.Name.Equals("CoreCompile", StringComparison.OrdinalIgnoreCase) ||
-            t.Name.Equals("Csc", StringComparison.OrdinalIgnoreCase) ||
-            t.Name.Equals("Vbc", StringComparison.OrdinalIgnoreCase) ||
-            t.Name.Equals("Fsc", StringComparison.OrdinalIgnoreCase)).ToList();
-
-        // Calculate total execution time for executed targets
-        var totalExecutionTimeMs = executedTargets.Sum(t => GetDurationMs(t.StartTime, t.EndTime));
-
-        // Heuristics for build type
-        // Note: These are hints, not definitive - comparison context is needed for best results
-        // - High skip rate (>60%) suggests incremental
-        // - Many up-to-date messages suggest incremental
-        // - Having compilation targets suggests actual work was done
-        var isLikelyIncremental = skippedPercent > 60 || upToDateCount > 50;
-        var isLikelyClean = skippedPercent < 20 && coreCompileTargets.Count > 0;
-
-        return new BuildTypeAnalysis
+        for (long i = 0; i < index.Targets.Count; i++)
         {
-            TotalTargets = totalTargets,
-            ExecutedTargets = executedTargets.Count,
-            SkippedTargets = skippedTargets.Count,
+            var t = index.Targets[i];
+            if (t.SkipReason != TargetSkipKind.NotSkipped)
+            {
+                skippedCount++;
+                if (t.SkipReason == TargetSkipKind.OutputsUpToDate)
+                    upToDateCount++;
+            }
+            else
+            {
+                executedCount++;
+                totalExecutionMs += BinlogIndexQuery.DurationMs(t.StartTicks, t.EndTicks);
+                var name = index.GetString(t.NameId);
+                if (name != null &&
+                    (name.Equals("CoreCompile", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Csc", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Vbc", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Fsc", StringComparison.OrdinalIgnoreCase)))
+                    compilationTargets++;
+            }
+        }
+
+        var total = executedCount + skippedCount;
+        var skippedPercent = total > 0 ? (double)skippedCount / total * 100 : 0;
+        var isLikelyIncremental = skippedPercent > 60 || upToDateCount > 50;
+        var isLikelyClean = skippedPercent < 20 && compilationTargets > 0;
+
+        return new IndexBuildTypeAnalysis
+        {
+            TotalTargets = total,
+            ExecutedTargets = executedCount,
+            SkippedTargets = skippedCount,
             SkippedPercent = Math.Round(skippedPercent, 1),
             UpToDateMessageCount = upToDateCount,
-            CompilationTargetsExecuted = coreCompileTargets.Count,
-            TotalExecutionTimeMs = totalExecutionTimeMs,
+            CompilationTargetsExecuted = compilationTargets,
+            TotalExecutionTimeMs = totalExecutionMs,
             IsLikelyIncremental = isLikelyIncremental,
             IsLikelyClean = isLikelyClean
         };
     }
 
     private static string GenerateComparisonConclusion(
-        BuildTypeAnalysis baselineAnalysis,
-        BuildTypeAnalysis comparisonAnalysis,
+        IndexBuildTypeAnalysis baselineAnalysis,
+        IndexBuildTypeAnalysis comparisonAnalysis,
         double baselineDurationMs,
         double comparisonDurationMs,
         bool baselineSucceeded,
@@ -260,111 +260,64 @@ public static partial class BinlogTools
             ? ((comparisonDurationMs - baselineDurationMs) / baselineDurationMs) * 100
             : 0;
 
-        // Calculate execution time difference (actual work done, not wall clock)
-        var execTimeChangePercent = baselineAnalysis.TotalExecutionTimeMs > 0
-            ? ((comparisonAnalysis.TotalExecutionTimeMs - baselineAnalysis.TotalExecutionTimeMs) / baselineAnalysis.TotalExecutionTimeMs) * 100
-            : 0;
-
-        // Success/failure changes take priority
         if (baselineSucceeded && !comparisonSucceeded)
             return "BUILD REGRESSION: Comparison build failed while baseline succeeded. Check errors section.";
-
         if (!baselineSucceeded && comparisonSucceeded)
             return "BUILD FIXED: Comparison build succeeded while baseline failed.";
 
-        // Large performance difference (>40% faster) strongly suggests incremental vs clean
-        // even if both builds have similar target skip rates
         if (durationChangePercent < -40)
         {
-            // Comparison is much faster - likely incremental (no-op or minimal work)
             if (baselineAnalysis.CompilationTargetsExecuted > 0 && comparisonAnalysis.CompilationTargetsExecuted > 0)
-            {
-                // Both compiled, but comparison was much faster
                 return $"INCREMENTAL BUILD LIKELY: Comparison build is {Math.Abs(durationChangePercent):0.#}% faster than baseline. " +
                        $"Both builds executed {comparisonAnalysis.CompilationTargetsExecuted} compilation targets, but comparison completed " +
                        $"in {FormatDuration(TimeSpan.FromMilliseconds(comparisonDurationMs))} vs baseline's {FormatDuration(TimeSpan.FromMilliseconds(baselineDurationMs))}. " +
-                       $"This pattern suggests the comparison build had cached outputs and performed minimal actual work.";
-            }
-            else if (baselineAnalysis.CompilationTargetsExecuted > 0)
-            {
-                // Baseline compiled, comparison didn't
+                       "This pattern suggests the comparison build had cached outputs and performed minimal actual work.";
+            if (baselineAnalysis.CompilationTargetsExecuted > 0)
                 return $"INCREMENTAL BUILD DETECTED: Comparison build is {Math.Abs(durationChangePercent):0.#}% faster. " +
                        $"Baseline executed {baselineAnalysis.CompilationTargetsExecuted} compilation targets while comparison executed {comparisonAnalysis.CompilationTargetsExecuted}. " +
-                       $"The comparison appears to be a no-op incremental build (all outputs up-to-date).";
-            }
-            else
-            {
-                return $"SIGNIFICANT SPEEDUP: Comparison build is {Math.Abs(durationChangePercent):0.#}% faster than baseline " +
-                       $"({FormatDuration(TimeSpan.FromMilliseconds(comparisonDurationMs))} vs {FormatDuration(TimeSpan.FromMilliseconds(baselineDurationMs))}). " +
-                       $"This suggests the comparison build had more cached/up-to-date outputs.";
-            }
+                       "The comparison appears to be a no-op incremental build (all outputs up-to-date).";
+            return $"SIGNIFICANT SPEEDUP: Comparison build is {Math.Abs(durationChangePercent):0.#}% faster than baseline " +
+                   $"({FormatDuration(TimeSpan.FromMilliseconds(comparisonDurationMs))} vs {FormatDuration(TimeSpan.FromMilliseconds(baselineDurationMs))}). " +
+                   "This suggests the comparison build had more cached/up-to-date outputs.";
         }
 
         if (durationChangePercent > 40)
-        {
-            // Comparison is much slower - likely clean vs incremental
             return $"CLEAN BUILD LIKELY: Comparison build is {durationChangePercent:0.#}% slower than baseline. " +
-                   $"This pattern suggests the comparison build performed a full rebuild while baseline may have been incremental.";
-        }
+                   "This pattern suggests the comparison build performed a full rebuild while baseline may have been incremental.";
 
-        // Check for clean vs incremental based on heuristics
         if (baselineAnalysis.IsLikelyClean && comparisonAnalysis.IsLikelyIncremental)
-        {
             return $"INCREMENTAL BUILD DETECTED: The comparison build appears to be an incremental build " +
-                   $"(skipped {comparisonAnalysis.SkippedPercent:0.#}% of targets, {comparisonAnalysis.UpToDateMessageCount} up-to-date messages) " +
+                   $"(skipped {comparisonAnalysis.SkippedPercent:0.#}% of targets, {comparisonAnalysis.UpToDateMessageCount} up-to-date outputs) " +
                    $"while baseline was likely a clean build (only {baselineAnalysis.SkippedPercent:0.#}% skipped). " +
                    $"The {Math.Abs(durationChangePercent):0.#}% faster build time is expected behavior for incremental builds.";
-        }
 
         if (baselineAnalysis.IsLikelyIncremental && comparisonAnalysis.IsLikelyClean)
-        {
             return $"CLEAN BUILD DETECTED: The comparison build appears to be a clean build " +
                    $"(only {comparisonAnalysis.SkippedPercent:0.#}% skipped) while baseline was likely incremental " +
                    $"({baselineAnalysis.SkippedPercent:0.#}% skipped). The longer build time is expected.";
-        }
 
-        // Both incremental
         if (baselineAnalysis.IsLikelyIncremental && comparisonAnalysis.IsLikelyIncremental)
         {
-            if (Math.Abs(durationChangePercent) < 10)
-                return "Both builds appear to be incremental builds with similar performance.";
-            else if (durationChangePercent > 0)
-                return $"Both builds are incremental. Comparison is {durationChangePercent:0.#}% slower - investigate targets that executed.";
-            else
-                return $"Both builds are incremental. Comparison is {Math.Abs(durationChangePercent):0.#}% faster.";
+            if (Math.Abs(durationChangePercent) < 10) return "Both builds appear to be incremental builds with similar performance.";
+            return durationChangePercent > 0
+                ? $"Both builds are incremental. Comparison is {durationChangePercent:0.#}% slower - investigate targets that executed."
+                : $"Both builds are incremental. Comparison is {Math.Abs(durationChangePercent):0.#}% faster.";
         }
 
-        // Both clean builds
         if (baselineAnalysis.IsLikelyClean && comparisonAnalysis.IsLikelyClean)
         {
-            if (Math.Abs(durationChangePercent) < 10)
-                return "Both builds appear to be clean builds with similar performance.";
-            else if (durationChangePercent > 20)
-                return $"PERFORMANCE REGRESSION: Comparison build is {durationChangePercent:0.#}% slower. Review targetTimingChanges for bottlenecks.";
-            else if (durationChangePercent < -20)
-                return $"PERFORMANCE IMPROVEMENT: Comparison build is {Math.Abs(durationChangePercent):0.#}% faster.";
-            else
-                return $"Both builds are clean builds. Duration changed by {durationChangePercent:0.#}%.";
+            if (Math.Abs(durationChangePercent) < 10) return "Both builds appear to be clean builds with similar performance.";
+            if (durationChangePercent > 20) return $"PERFORMANCE REGRESSION: Comparison build is {durationChangePercent:0.#}% slower. Review targetTimingChanges for bottlenecks.";
+            if (durationChangePercent < -20) return $"PERFORMANCE IMPROVEMENT: Comparison build is {Math.Abs(durationChangePercent):0.#}% faster.";
+            return $"Both builds are clean builds. Duration changed by {durationChangePercent:0.#}%.";
         }
 
-        // Default
-        if (durationChangePercent > 20)
-            return $"Comparison build is {durationChangePercent:0.#}% slower than baseline.";
-        else if (durationChangePercent < -20)
-            return $"Comparison build is {Math.Abs(durationChangePercent):0.#}% faster than baseline.";
-        else
-            return "Builds have similar performance characteristics.";
+        if (durationChangePercent > 20) return $"Comparison build is {durationChangePercent:0.#}% slower than baseline.";
+        if (durationChangePercent < -20) return $"Comparison build is {Math.Abs(durationChangePercent):0.#}% faster than baseline.";
+        return "Builds have similar performance characteristics.";
     }
 
-    private class BuildData
-    {
-        public List<Error> Errors { get; } = [];
-        public List<Warning> Warnings { get; } = [];
-        public List<Target> Targets { get; } = [];
-        public List<Message> Messages { get; } = [];
-    }
-
-    private class BuildTypeAnalysis
+    private sealed class IndexBuildTypeAnalysis
     {
         public int TotalTargets { get; init; }
         public int ExecutedTargets { get; init; }
@@ -390,10 +343,9 @@ public static partial class BinlogTools
 
         return ExecuteBinlogComparisonWithFormat(baselinePath, comparisonPath, outputFormat, "Property Differences", (baseline, comparison) =>
         {
-            var baselineProps = CollectProperties(baseline, nameFilter);
-            var comparisonProps = CollectProperties(comparison, nameFilter);
+            var baselineProps = CollectPropertiesFromIndex(baseline, nameFilter);
+            var comparisonProps = CollectPropertiesFromIndex(comparison, nameFilter);
 
-            // Important property names to highlight
             var importantNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "Configuration", "Platform", "TargetFramework", "TargetFrameworks",
@@ -403,20 +355,13 @@ public static partial class BinlogTools
                 "MSBuildProjectDirectory", "MSBuildProjectFile", "RuntimeIdentifier"
             };
 
-            // Filter to important only if requested
             if (importantOnly)
             {
-                baselineProps = baselineProps
-                    .Where(kvp => importantNames.Contains(kvp.Key.Split(':')[0]))
-                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
-                comparisonProps = comparisonProps
-                    .Where(kvp => importantNames.Contains(kvp.Key.Split(':')[0]))
-                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                baselineProps = baselineProps.Where(kvp => importantNames.Contains(kvp.Key.Split(':')[0])).ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                comparisonProps = comparisonProps.Where(kvp => importantNames.Contains(kvp.Key.Split(':')[0])).ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
             }
 
-            // Find differences
             var allKeys = baselineProps.Keys.Union(comparisonProps.Keys).ToHashSet();
-
             var added = new List<object>();
             var removed = new List<object>();
             var changed = new List<object>();
@@ -427,73 +372,26 @@ public static partial class BinlogTools
                 var parts = key.Split(':', 2);
                 var propName = parts[0];
                 var project = parts.Length > 1 ? parts[1] : null;
-
                 var hasBaseline = baselineProps.TryGetValue(key, out var baseValue);
                 var hasComparison = comparisonProps.TryGetValue(key, out var compValue);
 
                 if (hasBaseline && hasComparison)
                 {
                     if (baseValue != compValue)
-                    {
-                        changed.Add(new
-                        {
-                            property = propName,
-                            project,
-                            baselineValue = TruncateValue(baseValue, 100),
-                            comparisonValue = TruncateValue(compValue, 100),
-                            isImportant = importantNames.Contains(propName)
-                        });
-                    }
+                        changed.Add(new { property = propName, project, baselineValue = TruncateValue(baseValue, 100), comparisonValue = TruncateValue(compValue, 100), isImportant = importantNames.Contains(propName) });
                     else
-                    {
                         unchanged++;
-                    }
                 }
                 else if (hasComparison && !hasBaseline)
-                {
-                    added.Add(new
-                    {
-                        property = propName,
-                        project,
-                        value = TruncateValue(compValue, 100),
-                        isImportant = importantNames.Contains(propName)
-                    });
-                }
+                    added.Add(new { property = propName, project, value = TruncateValue(compValue, 100), isImportant = importantNames.Contains(propName) });
                 else if (hasBaseline && !hasComparison)
-                {
-                    removed.Add(new
-                    {
-                        property = propName,
-                        project,
-                        value = TruncateValue(baseValue, 100),
-                        isImportant = importantNames.Contains(propName)
-                    });
-                }
+                    removed.Add(new { property = propName, project, value = TruncateValue(baseValue, 100), isImportant = importantNames.Contains(propName) });
             }
 
-            // Sort important properties first
-            var sortedChanged = changed.Cast<dynamic>()
-                .OrderByDescending(c => (bool)c.isImportant)
-                .ThenBy(c => (string)c.property)
-                .Take(50)
-                .ToList();
-
-            var sortedAdded = added.Cast<dynamic>()
-                .OrderByDescending(a => (bool)a.isImportant)
-                .ThenBy(a => (string)a.property)
-                .Take(30)
-                .ToList();
-
-            var sortedRemoved = removed.Cast<dynamic>()
-                .OrderByDescending(r => (bool)r.isImportant)
-                .ThenBy(r => (string)r.property)
-                .Take(30)
-                .ToList();
-
-            // Find important changes specifically
-            var importantChanges = changed.Cast<dynamic>()
-                .Where(c => (bool)c.isImportant)
-                .ToList();
+            var sortedChanged = changed.Cast<dynamic>().OrderByDescending(c => (bool)c.isImportant).ThenBy(c => (string)c.property).Take(50).ToList();
+            var sortedAdded = added.Cast<dynamic>().OrderByDescending(a => (bool)a.isImportant).ThenBy(a => (string)a.property).Take(30).ToList();
+            var sortedRemoved = removed.Cast<dynamic>().OrderByDescending(r => (bool)r.isImportant).ThenBy(r => (string)r.property).Take(30).ToList();
+            var importantChanges = changed.Cast<dynamic>().Where(c => (bool)c.isImportant).ToList();
 
             return new
             {
@@ -519,23 +417,30 @@ public static partial class BinlogTools
         });
     }
 
-    private static Dictionary<string, string?> CollectProperties(Build build, string? nameFilter)
+    private static Dictionary<string, string?> CollectPropertiesFromIndex(BinlogIndex index, string? nameFilter)
     {
-        var props = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        bool[]? filterMatches = null;
+        if (!string.IsNullOrEmpty(nameFilter))
+            filterMatches = BinlogSearch.MatchStrings(index, nameFilter);
 
-        build.VisitAllChildren<Property>(p =>
+        var latest = new Dictionary<string, (int ValueId, int Sequence)>(StringComparer.OrdinalIgnoreCase);
+
+        for (long i = 0; i < index.Properties.Count; i++)
         {
-            if (p.Name.FailsFilter(nameFilter))
-                return;
+            var p = index.Properties[i];
+            if (filterMatches != null && ((uint)p.NameId >= (uint)filterMatches.Length || !filterMatches[p.NameId]))
+                continue;
 
-            var project = GetProjectName(p) ?? "Global";
-            var key = $"{p.Name}:{project}";
+            var name = index.GetString(p.NameId);
+            if (name == null) continue;
+            var project = index.GetProjectName(p.Scope) ?? "Global";
+            var key = $"{name}:{project}";
 
-            // Keep the last value (final value wins)
-            props[key] = p.Value;
-        });
+            if (!latest.TryGetValue(key, out var ex) || p.Sequence > ex.Sequence)
+                latest[key] = (p.ValueId, p.Sequence);
+        }
 
-        return props;
+        return latest.ToDictionary(kv => kv.Key, kv => index.GetString(kv.Value.ValueId), StringComparer.OrdinalIgnoreCase);
     }
 
     [McpServerTool, Description("Compares MSBuild items between two builds - shows added, removed items (Compile, PackageReference, Reference, etc.)")]
@@ -546,7 +451,6 @@ public static partial class BinlogTools
     {
         return ExecuteBinlogComparison(baselinePath, comparisonPath, (baseline, comparison) =>
         {
-            // Default item types to compare
             var itemTypes = string.IsNullOrEmpty(itemType)
                 ? new[] { "Compile", "PackageReference", "Reference", "ProjectReference", "Content", "None" }
                 : new[] { itemType };
@@ -555,11 +459,9 @@ public static partial class BinlogTools
 
             foreach (var type in itemTypes)
             {
-                var baselineItems = CollectItems(baseline, type);
-                var comparisonItems = CollectItems(comparison, type);
-
+                var baselineItems = CollectItemsFromIndex(baseline, type);
+                var comparisonItems = CollectItemsFromIndex(comparison, type);
                 var allKeys = baselineItems.Keys.Union(comparisonItems.Keys).ToHashSet();
-
                 var added = new List<object>();
                 var removed = new List<object>();
                 var versionChanged = new List<object>();
@@ -568,45 +470,21 @@ public static partial class BinlogTools
                 {
                     var hasBaseline = baselineItems.TryGetValue(key, out var baseInfo);
                     var hasComparison = comparisonItems.TryGetValue(key, out var compInfo);
+                    var itemSpec = key.Split(':')[0];
+                    var proj = key.Contains(':') ? key.Split(':')[1] : null;
 
                     if (hasBaseline && hasComparison)
                     {
-                        // Check for version changes (mainly for PackageReference)
-                        if (baseInfo.version != null && compInfo.version != null &&
-                            baseInfo.version != compInfo.version)
-                        {
-                            versionChanged.Add(new
-                            {
-                                item = key.Split(':')[0],
-                                project = key.Contains(':') ? key.Split(':')[1] : null,
-                                baselineVersion = baseInfo.version,
-                                comparisonVersion = compInfo.version
-                            });
-                        }
+                        if (baseInfo.version != null && compInfo.version != null && baseInfo.version != compInfo.version)
+                            versionChanged.Add(new { item = itemSpec, project = proj, baselineVersion = baseInfo.version, comparisonVersion = compInfo.version });
                     }
                     else if (hasComparison && !hasBaseline)
-                    {
-                        added.Add(new
-                        {
-                            item = key.Split(':')[0],
-                            project = key.Contains(':') ? key.Split(':')[1] : null,
-                            version = compInfo.version,
-                            metadata = compInfo.metadata
-                        });
-                    }
+                        added.Add(new { item = itemSpec, project = proj, version = compInfo.version, metadata = compInfo.metadata });
                     else if (hasBaseline && !hasComparison)
-                    {
-                        removed.Add(new
-                        {
-                            item = key.Split(':')[0],
-                            project = key.Contains(':') ? key.Split(':')[1] : null,
-                            version = baseInfo.version
-                        });
-                    }
+                        removed.Add(new { item = itemSpec, project = proj, version = baseInfo.version });
                 }
 
                 if (added.Count > 0 || removed.Count > 0 || versionChanged.Count > 0)
-                {
                     results.Add(new
                     {
                         itemType = type,
@@ -619,10 +497,8 @@ public static partial class BinlogTools
                         removed = removed.Take(30).ToList(),
                         versionChanged = versionChanged.Take(20).ToList()
                     });
-                }
             }
 
-            // Summary
             var totalAdded = results.Sum(r => ((dynamic)r).addedCount);
             var totalRemoved = results.Sum(r => ((dynamic)r).removedCount);
             var totalVersionChanged = results.Sum(r => ((dynamic)r).versionChangedCount);
@@ -632,49 +508,45 @@ public static partial class BinlogTools
                 baselineFile = baselinePath,
                 comparisonFile = comparisonPath,
                 itemTypeFilter = itemType,
-                summary = new
-                {
-                    itemTypesCompared = results.Count,
-                    totalAdded,
-                    totalRemoved,
-                    totalVersionChanged
-                },
+                summary = new { itemTypesCompared = results.Count, totalAdded, totalRemoved, totalVersionChanged },
                 itemDiffs = results
             };
         });
     }
 
-    private static Dictionary<string, (string? version, Dictionary<string, string>? metadata)> CollectItems(Build build, string itemType)
+    private static Dictionary<string, (string? version, Dictionary<string, string>? metadata)> CollectItemsFromIndex(BinlogIndex index, string itemType)
     {
+        var typeId = ResolveStringId(index, itemType);
+        if (typeId < 0)
+            return new Dictionary<string, (string? version, Dictionary<string, string>? metadata)>(StringComparer.OrdinalIgnoreCase);
+
         var items = new Dictionary<string, (string? version, Dictionary<string, string>? metadata)>(StringComparer.OrdinalIgnoreCase);
 
-        build.VisitAllChildren<AddItem>(addItem =>
+        for (long i = 0; i < index.Items.Count; i++)
         {
-            if (!addItem.Name.Equals(itemType, StringComparison.OrdinalIgnoreCase))
-                return;
+            var item = index.Items[i];
+            if (item.ItemTypeId != typeId) continue;
+            if (item.Source != ItemSourceKind.Evaluation && item.Source != ItemSourceKind.AddItem) continue;
 
-            var project = GetProjectFile(addItem) ?? "Unknown";
-            var projectName = Path.GetFileNameWithoutExtension(project);
+            var spec = index.GetString(item.SpecId);
+            if (spec == null) continue;
 
-            foreach (var item in addItem.Children.OfType<Item>())
+            var projectFile = index.GetProjectFile(item.Scope) ?? "Unknown";
+            var projectName = Path.GetFileNameWithoutExtension(projectFile);
+            var key = $"{spec}:{projectName}";
+            if (items.ContainsKey(key)) continue;
+
+            var metaDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string? version = null;
+            foreach (var (metaName, metaValue) in index.GetItemMetadata(i))
             {
-                var itemValue = item.Text ?? "";
-                var key = $"{itemValue}:{projectName}";
-
-                // Extract metadata
-                var metadata = new Dictionary<string, string>();
-                string? version = null;
-
-                foreach (var meta in item.Children.OfType<Metadata>())
-                {
-                    metadata[meta.Name] = meta.Value;
-                    if (meta.Name.Equals("Version", StringComparison.OrdinalIgnoreCase))
-                        version = meta.Value;
-                }
-
-                items[key] = (version, metadata.Count > 0 ? metadata : null);
+                metaDict[metaName] = metaValue ?? "";
+                if (string.Equals(metaName, "Version", StringComparison.OrdinalIgnoreCase))
+                    version = metaValue;
             }
-        });
+
+            items[key] = (version, metaDict.Count > 0 ? metaDict : null);
+        }
 
         return items;
     }
@@ -692,11 +564,9 @@ public static partial class BinlogTools
 
         return ExecuteBinlogComparisonWithFormat(baselinePath, comparisonPath, outputFormat, "Target Execution Differences", (baseline, comparison) =>
         {
-            var baselineTargets = CollectTargetExecutions(baseline, projectFilter);
-            var comparisonTargets = CollectTargetExecutions(comparison, projectFilter);
-
+            var baselineTargets = CollectTargetExecutionsFromIndex(baseline, projectFilter);
+            var comparisonTargets = CollectTargetExecutionsFromIndex(comparison, projectFilter);
             var allKeys = baselineTargets.Keys.Union(comparisonTargets.Keys).ToHashSet();
-
             var onlyInBaseline = new List<object>();
             var onlyInComparison = new List<object>();
             var inBoth = new List<object>();
@@ -706,12 +576,9 @@ public static partial class BinlogTools
             {
                 var hasBaseline = baselineTargets.TryGetValue(key, out var baseInfo);
                 var hasComparison = comparisonTargets.TryGetValue(key, out var compInfo);
-
-                // Apply duration filter
                 var baseDuration = hasBaseline ? baseInfo.durationMs : 0;
                 var compDuration = hasComparison ? compInfo.durationMs : 0;
-                if (baseDuration < minDurationMs && compDuration < minDurationMs)
-                    continue;
+                if (baseDuration < minDurationMs && compDuration < minDurationMs) continue;
 
                 var parts = key.Split(':', 2);
                 var targetName = parts[0];
@@ -719,73 +586,24 @@ public static partial class BinlogTools
 
                 if (hasBaseline && hasComparison)
                 {
-                    // Check for status changes (succeeded vs failed)
                     if (baseInfo.succeeded != compInfo.succeeded)
-                    {
-                        statusChanged.Add(new
-                        {
-                            target = targetName,
-                            project,
-                            baselineSucceeded = baseInfo.succeeded,
-                            comparisonSucceeded = compInfo.succeeded,
-                            baselineDurationMs = Math.Round(baseDuration, 1),
-                            comparisonDurationMs = Math.Round(compDuration, 1)
-                        });
-                    }
+                        statusChanged.Add(new { target = targetName, project, baselineSucceeded = baseInfo.succeeded, comparisonSucceeded = compInfo.succeeded, baselineDurationMs = Math.Round(baseDuration, 1), comparisonDurationMs = Math.Round(compDuration, 1) });
                     else
                     {
                         var durationChange = compDuration - baseDuration;
-                        if (Math.Abs(durationChange) > 100) // Only track significant changes
-                        {
-                            inBoth.Add(new
-                            {
-                                target = targetName,
-                                project,
-                                baselineDurationMs = Math.Round(baseDuration, 1),
-                                comparisonDurationMs = Math.Round(compDuration, 1),
-                                durationChangeMs = Math.Round(durationChange, 1),
-                                changePercent = baseDuration > 0 ? Math.Round(durationChange / baseDuration * 100, 1) : 0
-                            });
-                        }
+                        if (Math.Abs(durationChange) > 100)
+                            inBoth.Add(new { target = targetName, project, baselineDurationMs = Math.Round(baseDuration, 1), comparisonDurationMs = Math.Round(compDuration, 1), durationChangeMs = Math.Round(durationChange, 1), changePercent = baseDuration > 0 ? Math.Round(durationChange / baseDuration * 100, 1) : 0 });
                     }
                 }
                 else if (hasComparison && !hasBaseline)
-                {
-                    onlyInComparison.Add(new
-                    {
-                        target = targetName,
-                        project,
-                        succeeded = compInfo.succeeded,
-                        durationMs = Math.Round(compDuration, 1)
-                    });
-                }
+                    onlyInComparison.Add(new { target = targetName, project, succeeded = compInfo.succeeded, durationMs = Math.Round(compDuration, 1) });
                 else if (hasBaseline && !hasComparison)
-                {
-                    onlyInBaseline.Add(new
-                    {
-                        target = targetName,
-                        project,
-                        succeeded = baseInfo.succeeded,
-                        durationMs = Math.Round(baseDuration, 1)
-                    });
-                }
+                    onlyInBaseline.Add(new { target = targetName, project, succeeded = baseInfo.succeeded, durationMs = Math.Round(baseDuration, 1) });
             }
 
-            // Sort by duration
-            var sortedOnlyBaseline = onlyInBaseline.Cast<dynamic>()
-                .OrderByDescending(t => (double)t.durationMs)
-                .Take(30)
-                .ToList();
-
-            var sortedOnlyComparison = onlyInComparison.Cast<dynamic>()
-                .OrderByDescending(t => (double)t.durationMs)
-                .Take(30)
-                .ToList();
-
-            var sortedTimingChanges = inBoth.Cast<dynamic>()
-                .OrderByDescending(t => Math.Abs((double)t.durationChangeMs))
-                .Take(30)
-                .ToList();
+            var sortedOnlyBaseline = onlyInBaseline.Cast<dynamic>().OrderByDescending(t => (double)t.durationMs).Take(30).ToList();
+            var sortedOnlyComparison = onlyInComparison.Cast<dynamic>().OrderByDescending(t => (double)t.durationMs).Take(30).ToList();
+            var sortedTimingChanges = inBoth.Cast<dynamic>().OrderByDescending(t => Math.Abs((double)t.durationChangeMs)).Take(30).ToList();
 
             return new
             {
@@ -810,31 +628,26 @@ public static partial class BinlogTools
         });
     }
 
-    private static Dictionary<string, (bool succeeded, double durationMs)> CollectTargetExecutions(Build build, string? projectFilter)
+    private static Dictionary<string, (bool succeeded, double durationMs)> CollectTargetExecutionsFromIndex(BinlogIndex index, string? projectFilter)
     {
         var targets = new Dictionary<string, (bool succeeded, double durationMs)>(StringComparer.OrdinalIgnoreCase);
-
-        build.VisitAllChildren<Target>(t =>
+        for (long i = 0; i < index.Targets.Count; i++)
         {
-            var projectName = t.Project?.Name ?? "Unknown";
+            var t = index.Targets[i];
+            var projectName = index.GetProjectName(t.ParentScope) ?? "Unknown";
+            if (projectName.FailsFilter(projectFilter)) continue;
 
-            if (projectName.FailsFilter(projectFilter))
-                return;
+            var name = index.GetString(t.NameId);
+            if (name == null) continue;
 
-            var key = $"{t.Name}:{projectName}";
-            var duration = GetDurationMs(t.StartTime, t.EndTime);
+            var key = $"{name}:{projectName}";
+            var duration = BinlogIndexQuery.DurationMs(t.StartTicks, t.EndTicks);
 
-            // If target ran multiple times, sum durations
             if (targets.TryGetValue(key, out var existing))
-            {
-                targets[key] = (t.Succeeded && existing.succeeded, existing.durationMs + duration);
-            }
+                targets[key] = (t.Succeeded == 1 && existing.succeeded, existing.durationMs + duration);
             else
-            {
-                targets[key] = (t.Succeeded, duration);
-            }
-        });
-
+                targets[key] = (t.Succeeded == 1, duration);
+        }
         return targets;
     }
 
@@ -846,11 +659,9 @@ public static partial class BinlogTools
     {
         return ExecuteBinlogComparison(baselinePath, comparisonPath, (baseline, comparison) =>
         {
-            var baselineImports = CollectImports(baseline, projectFilter);
-            var comparisonImports = CollectImports(comparison, projectFilter);
-
+            var baselineImports = CollectImportsFromIndex(baseline, projectFilter);
+            var comparisonImports = CollectImportsFromIndex(comparison, projectFilter);
             var allKeys = baselineImports.Keys.Union(comparisonImports.Keys).ToHashSet();
-
             var added = new List<object>();
             var removed = new List<object>();
             var inBoth = 0;
@@ -859,60 +670,21 @@ public static partial class BinlogTools
             {
                 var hasBaseline = baselineImports.TryGetValue(key, out var baseInfo);
                 var hasComparison = comparisonImports.TryGetValue(key, out var compInfo);
-
                 var parts = key.Split(':', 2);
                 var importFile = parts[0];
                 var project = parts.Length > 1 ? parts[1] : null;
 
-                if (hasBaseline && hasComparison)
-                {
-                    inBoth++;
-                }
+                if (hasBaseline && hasComparison) inBoth++;
                 else if (hasComparison && !hasBaseline)
-                {
-                    added.Add(new
-                    {
-                        file = Path.GetFileName(importFile),
-                        fullPath = TruncateValue(importFile, 150),
-                        project,
-                        type = compInfo
-                    });
-                }
+                    added.Add(new { file = Path.GetFileName(importFile), fullPath = TruncateValue(importFile, 150), project, type = compInfo });
                 else if (hasBaseline && !hasComparison)
-                {
-                    removed.Add(new
-                    {
-                        file = Path.GetFileName(importFile),
-                        fullPath = TruncateValue(importFile, 150),
-                        project,
-                        type = baseInfo
-                    });
-                }
+                    removed.Add(new { file = Path.GetFileName(importFile), fullPath = TruncateValue(importFile, 150), project, type = baseInfo });
             }
 
-            // Categorize by type
-            var addedByType = added.Cast<dynamic>()
-                .GroupBy(a => (string)a.type)
-                .Select(g => new { type = g.Key, count = g.Count(), files = g.Select(f => (string)f.file).Take(10).ToList() })
-                .ToList();
-
-            var removedByType = removed.Cast<dynamic>()
-                .GroupBy(r => (string)r.type)
-                .Select(g => new { type = g.Key, count = g.Count(), files = g.Select(f => (string)f.file).Take(10).ToList() })
-                .ToList();
-
-            // Check for significant changes (SDK, Directory.Build, etc.)
-            var significantAdded = added.Cast<dynamic>()
-                .Where(a => ((string)a.type).Contains("SDK") ||
-                           ((string)a.type).Contains("Directory") ||
-                           ((string)a.file).Contains("Directory.Build"))
-                .ToList();
-
-            var significantRemoved = removed.Cast<dynamic>()
-                .Where(r => ((string)r.type).Contains("SDK") ||
-                           ((string)r.type).Contains("Directory") ||
-                           ((string)r.file).Contains("Directory.Build"))
-                .ToList();
+            var addedByType = added.Cast<dynamic>().GroupBy(a => (string)a.type).Select(g => new { type = g.Key, count = g.Count(), files = g.Select(f => (string)f.file).Take(10).ToList() }).ToList();
+            var removedByType = removed.Cast<dynamic>().GroupBy(r => (string)r.type).Select(g => new { type = g.Key, count = g.Count(), files = g.Select(f => (string)f.file).Take(10).ToList() }).ToList();
+            var significantAdded = added.Cast<dynamic>().Where(a => ((string)a.type).Contains("SDK") || ((string)a.type).Contains("Directory") || ((string)a.file).Contains("Directory.Build")).ToList();
+            var significantRemoved = removed.Cast<dynamic>().Where(r => ((string)r.type).Contains("SDK") || ((string)r.type).Contains("Directory") || ((string)r.file).Contains("Directory.Build")).ToList();
 
             return new
             {
@@ -929,7 +701,7 @@ public static partial class BinlogTools
                     significantChanges = significantAdded.Count + significantRemoved.Count
                 },
                 significantChanges = significantAdded.Count > 0 || significantRemoved.Count > 0
-                    ? new { added = significantAdded, removed = significantRemoved }
+                    ? (object)new { added = significantAdded, removed = significantRemoved }
                     : null,
                 addedByType = addedByType.Count > 0 ? addedByType : null,
                 removedByType = removedByType.Count > 0 ? removedByType : null,
@@ -939,25 +711,20 @@ public static partial class BinlogTools
         });
     }
 
-    private static Dictionary<string, string> CollectImports(Build build, string? projectFilter)
+    private static Dictionary<string, string> CollectImportsFromIndex(BinlogIndex index, string? projectFilter)
     {
         var imports = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        build.VisitAllChildren<Import>(import =>
+        for (long i = 0; i < index.Imports.Count; i++)
         {
-            var projectName = GetProjectName(import) ?? GetProjectFile(import) ?? "Unknown";
+            var imp = index.Imports[i];
+            var projectName = index.GetProjectName(imp.Scope) ?? index.GetProjectFile(imp.Scope) ?? "Unknown";
+            if (projectName.FailsFilter(projectFilter)) continue;
 
-            if (projectName.FailsFilter(projectFilter))
-                return;
+            var importedFile = index.GetString(imp.ImportedFileId);
+            if (string.IsNullOrEmpty(importedFile)) continue;
 
-            var importedFile = import.ProjectFilePath ?? import.ImportedProjectFilePath ?? "";
-            if (string.IsNullOrEmpty(importedFile))
-                return;
-
-            var key = $"{importedFile}:{projectName}";
-            imports[key] = importedFile.DetermineImportType();
-        });
-
+            imports.TryAdd($"{importedFile}:{projectName}", importedFile.DetermineImportType());
+        }
         return imports;
     }
 
@@ -965,86 +732,68 @@ public static partial class BinlogTools
     public static string GetIncrementalBuildAnalysis(
         [Description("Path to the binlog file")] string binlogPath)
     {
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            var targets = new List<Target>();
-            var messages = new List<Message>();
+            var executedTargets = new List<(string Name, string Project, double DurationMs)>();
+            var skippedCount = 0;
 
-            build.VisitAllChildren<BaseNode>(node =>
+            for (long i = 0; i < index.Targets.Count; i++)
             {
-                switch (node)
-                {
-                    case Target t:
-                        targets.Add(t);
-                        break;
-                    case Message m:
-                        messages.Add(m);
-                        break;
-                }
-            });
+                var t = index.Targets[i];
+                var name = index.GetString(t.NameId) ?? "";
+                var project = index.GetProjectName(t.ParentScope) ?? "Unknown";
+                var durationMs = BinlogIndexQuery.DurationMs(t.StartTicks, t.EndTicks);
 
-            // Categorize targets
-            var executedTargets = targets.Where(t => GetDurationMs(t.StartTime, t.EndTime) > 0).ToList();
-            var skippedTargets = targets.Where(t => GetDurationMs(t.StartTime, t.EndTime) == 0).ToList();
+                if (t.SkipReason != TargetSkipKind.NotSkipped)
+                    skippedCount++;
+                else
+                    executedTargets.Add((name, project, durationMs));
+            }
 
-            // Find up-to-date messages
-            var upToDateMessages = messages
-                .Where(m => m.Text != null && (
-                    m.Text.Contains("Skipping target", StringComparison.OrdinalIgnoreCase) ||
-                    m.Text.Contains("up-to-date", StringComparison.OrdinalIgnoreCase) ||
-                    m.Text.Contains("Building target", StringComparison.OrdinalIgnoreCase) && m.Text.Contains("completely", StringComparison.OrdinalIgnoreCase)))
-                .Select(m => new
-                {
-                    message = m.Text,
-                    project = GetProjectName(m)
-                })
-                .Take(50)
-                .ToList();
+            var totalTargets = (int)index.Targets.Count;
+            var executedCount = executedTargets.Count;
+            var incrementalEfficiency = totalTargets > 0
+                ? Math.Round((double)skippedCount / totalTargets * 100, 1)
+                : 0;
 
-            // Find rebuild trigger messages
-            var rebuildTriggers = messages
-                .Where(m => m.Text != null && (
-                    m.Text.Contains("out of date", StringComparison.OrdinalIgnoreCase) ||
-                    m.Text.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase) ||
-                    m.Text.Contains("newer than", StringComparison.OrdinalIgnoreCase) ||
-                    m.Text.Contains("input file", StringComparison.OrdinalIgnoreCase) && m.Text.Contains("changed", StringComparison.OrdinalIgnoreCase)))
-                .Select(m => new
-                {
-                    message = m.Text,
-                    project = GetProjectName(m)
-                })
-                .Take(30)
-                .ToList();
-
-            // Group executed targets by project
             var targetsByProject = executedTargets
-                .GroupBy(t => t.Project?.Name ?? "Unknown")
+                .GroupBy(t => t.Project)
                 .Select(g => new
                 {
                     project = g.Key,
                     executedCount = g.Count(),
-                    totalDurationMs = g.Sum(t => GetDurationMs(t.StartTime, t.EndTime)),
-                    targets = g.OrderByDescending(t => GetDurationMs(t.StartTime, t.EndTime))
+                    totalDurationMs = g.Sum(t => t.DurationMs),
+                    targets = g.OrderByDescending(t => t.DurationMs)
                         .Take(10)
-                        .Select(t => new
-                        {
-                            name = t.Name,
-                            durationMs = GetDurationMs(t.StartTime, t.EndTime)
-                        })
+                        .Select(t => new { name = t.Name, durationMs = t.DurationMs })
                         .ToList()
                 })
                 .OrderByDescending(p => p.totalDurationMs)
                 .ToList();
 
-            // Key metrics
-            var totalTargets = targets.Count;
-            var executedCount = executedTargets.Count;
-            var skippedCount = skippedTargets.Count;
-            var incrementalEfficiency = totalTargets > 0
-                ? Math.Round((double)skippedCount / totalTargets * 100, 1)
-                : 0;
+            var upToDateMatches = BinlogSearch.MatchStrings(index, "up-to-date");
+            var skippingMatches = BinlogSearch.MatchStrings(index, "Skipping target");
+            var upToDateMessages = new List<object>();
 
-            return new
+            for (long i = 0; i < index.MessageCount && upToDateMessages.Count < 50; i++)
+            {
+                if (!BinlogSearch.IsMatch(index, upToDateMatches, i) && !BinlogSearch.IsMatch(index, skippingMatches, i))
+                    continue;
+                upToDateMessages.Add(new { message = index.FormatMessage(i), project = index.GetProjectName(index.MessageScopes[i]) });
+            }
+
+            var outOfDateMatches = BinlogSearch.MatchStrings(index, "out of date");
+            var newerThanMatches = BinlogSearch.MatchStrings(index, "newer than");
+            var rebuildTriggers = new List<object>();
+
+            for (long i = 0; i < index.MessageCount && rebuildTriggers.Count < 30; i++)
+            {
+                if (!BinlogSearch.IsMatch(index, outOfDateMatches, i) && !BinlogSearch.IsMatch(index, newerThanMatches, i))
+                    continue;
+                rebuildTriggers.Add(new { message = index.FormatMessage(i), project = index.GetProjectName(index.MessageScopes[i]) });
+            }
+
+            return (object)new
             {
                 file = binlogPath,
                 summary = new
@@ -1053,7 +802,7 @@ public static partial class BinlogTools
                     executedTargets = executedCount,
                     skippedTargets = skippedCount,
                     incrementalEfficiencyPercent = incrementalEfficiency,
-                    totalExecutionTimeMs = executedTargets.Sum(t => GetDurationMs(t.StartTime, t.EndTime))
+                    totalExecutionTimeMs = executedTargets.Sum(t => t.DurationMs)
                 },
                 targetsByProject,
                 upToDateMessages = upToDateMessages.Count > 0 ? upToDateMessages : null,

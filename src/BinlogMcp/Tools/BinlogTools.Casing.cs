@@ -1,4 +1,4 @@
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 using System.Text.Json;
@@ -20,126 +20,103 @@ public static partial class BinlogTools
         [Description("Maximum number of mismatches to return (default: 100)")] int limit = 100,
         [Description("Include paths outside the repo root (SDK, NuGet, etc.) - default: false")] bool includeExternal = false)
     {
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            // Infer repo root from the binlog if not provided
             var effectiveRoot = repoRoot;
             if (string.IsNullOrEmpty(effectiveRoot))
-            {
-                effectiveRoot = InferRepoRoot(build);
-            }
-
+                effectiveRoot = InferRepoRootFromIndex(index);
             if (!string.IsNullOrEmpty(effectiveRoot))
-            {
                 effectiveRoot = Path.GetFullPath(effectiveRoot);
-            }
 
             var mismatches = new List<object>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // Collect nodes from the binlog
-            var properties = new List<Property>();
-            var addItems = new List<AddItem>();
-            var imports = new List<Import>();
-
-            build.VisitAllChildren<BaseNode>(node =>
-            {
-                switch (node)
-                {
-                    case Property p:
-                        properties.Add(p);
-                        break;
-                    case AddItem a:
-                        addItems.Add(a);
-                        break;
-                    case Import i:
-                        imports.Add(i);
-                        break;
-                }
-            });
-
             // 1. Check properties with path-like values
-            foreach (var prop in properties)
+            for (long i = 0; i < index.Properties.Count; i++)
             {
                 if (mismatches.Count >= limit) break;
+                var p = index.Properties[i];
+                var value = index.GetString(p.ValueId);
+                if (string.IsNullOrEmpty(value) || !LooksLikePath(value) || ContainsMSBuildExpression(value)) continue;
 
-                var projectName = GetProjectName(prop);
+                var projectName = index.GetProjectName(p.Scope);
                 if (projectName.FailsFilter(projectFilter)) continue;
 
-                if (string.IsNullOrEmpty(prop.Value)) continue;
-                if (!LooksLikePath(prop.Value)) continue;
-                // Skip MSBuild expressions that haven't been fully evaluated
-                if (ContainsMSBuildExpression(prop.Value)) continue;
-
-                var mismatch = CheckPathCasing(prop.Value, effectiveRoot, includeExternal, seen);
+                var mismatch = CheckPathCasing(value, effectiveRoot, includeExternal, seen);
                 if (mismatch == null) continue;
 
-                var source = DeterminePropertySource(prop);
+                var propName = index.GetString(p.NameId);
+                var sourceFile = index.GetString(p.LocationId);
+                var targetName = index.GetTargetName(p.Scope);
+                var context = targetName != null ? $"Target: {targetName}" : "Project evaluation";
+
                 mismatches.Add(new
                 {
-                    observedPath = prop.Value,
+                    observedPath = value,
                     canonicalPath = mismatch.Value.canonicalPath,
                     mismatchSegments = mismatch.Value.mismatchSegments,
                     originKind = "Property",
-                    propertyOrItemName = prop.Name,
-                    sourceFile = source.sourceFile,
-                    sourceContext = source.context,
-                    projectFile = GetProjectFile(prop),
+                    propertyOrItemName = propName,
+                    sourceFile,
+                    sourceContext = context,
+                    projectFile = index.GetProjectFile(p.Scope),
                     project = projectName,
-                    isRepoLocal = IsUnderRoot(prop.Value, effectiveRoot),
+                    isRepoLocal = IsUnderRoot(value, effectiveRoot),
                 });
             }
 
-            // 2. Check item specs
-            foreach (var addItem in addItems)
+            // 2. Check item specs (Evaluation and AddItem sources)
+            for (long i = 0; i < index.Items.Count; i++)
             {
                 if (mismatches.Count >= limit) break;
+                var item = index.Items[i];
+                if (item.Source != ItemSourceKind.Evaluation && item.Source != ItemSourceKind.AddItem) continue;
 
-                var projectName = GetProjectName(addItem);
+                var spec = index.GetString(item.SpecId);
+                if (string.IsNullOrEmpty(spec) || !LooksLikePath(spec) || ContainsMSBuildExpression(spec)) continue;
+
+                var projectName = index.GetProjectName(item.Scope);
                 if (projectName.FailsFilter(projectFilter)) continue;
 
-                foreach (var item in addItem.Children.OfType<Item>())
+                var mismatch = CheckPathCasing(spec, effectiveRoot, includeExternal, seen);
+                if (mismatch == null) continue;
+
+                var itemType = index.GetString(item.ItemTypeId);
+                var targetName = index.GetTargetName(item.Scope);
+                var context = targetName != null ? $"Target: {targetName}, Item: {itemType}" : $"Evaluation, Item: {itemType}";
+
+                mismatches.Add(new
                 {
-                    if (mismatches.Count >= limit) break;
-                    if (string.IsNullOrEmpty(item.Text)) continue;
-                    if (!LooksLikePath(item.Text)) continue;
-                    if (ContainsMSBuildExpression(item.Text)) continue;
-
-                    var mismatch = CheckPathCasing(item.Text, effectiveRoot, includeExternal, seen);
-                    if (mismatch == null) continue;
-
-                    var source = DetermineItemSource(addItem);
-                    mismatches.Add(new
-                    {
-                        observedPath = item.Text,
-                        canonicalPath = mismatch.Value.canonicalPath,
-                        mismatchSegments = mismatch.Value.mismatchSegments,
-                        originKind = "Item",
-                        propertyOrItemName = addItem.Name,
-                        sourceFile = source.sourceFile,
-                        sourceContext = source.context,
-                        projectFile = GetProjectFile(addItem),
-                        project = projectName,
-                        isRepoLocal = IsUnderRoot(item.Text, effectiveRoot),
-                    });
-                }
+                    observedPath = spec,
+                    canonicalPath = mismatch.Value.canonicalPath,
+                    mismatchSegments = mismatch.Value.mismatchSegments,
+                    originKind = "Item",
+                    propertyOrItemName = itemType,
+                    sourceFile = index.GetProjectFile(item.Scope),
+                    sourceContext = context,
+                    projectFile = index.GetProjectFile(item.Scope),
+                    project = projectName,
+                    isRepoLocal = IsUnderRoot(spec, effectiveRoot),
+                });
             }
 
             // 3. Check import paths
-            foreach (var import in imports)
+            for (long i = 0; i < index.Imports.Count; i++)
             {
                 if (mismatches.Count >= limit) break;
+                var imp = index.Imports[i];
 
-                var importedPath = import.ImportedProjectFilePath ?? import.ProjectFilePath;
-                if (string.IsNullOrEmpty(importedPath)) continue;
-                if (ContainsMSBuildExpression(importedPath)) continue;
+                var importedPath = index.GetString(imp.ImportedFileId);
+                if (string.IsNullOrEmpty(importedPath) || ContainsMSBuildExpression(importedPath)) continue;
+
+                var projectName = index.GetProjectName(imp.Scope)
+                    ?? Path.GetFileNameWithoutExtension(index.GetProjectFile(imp.Scope) ?? "");
+                if (projectName.FailsFilter(projectFilter)) continue;
 
                 var mismatch = CheckPathCasing(importedPath, effectiveRoot, includeExternal, seen);
                 if (mismatch == null) continue;
 
-                var projectName = GetProjectNameForImport(import);
-                if (projectName.FailsFilter(projectFilter)) continue;
-
+                var importingFile = index.GetString(imp.ImportingFileId);
                 mismatches.Add(new
                 {
                     observedPath = importedPath,
@@ -147,22 +124,15 @@ public static partial class BinlogTools
                     mismatchSegments = mismatch.Value.mismatchSegments,
                     originKind = "Import",
                     propertyOrItemName = (string?)null,
-                    sourceFile = import.ProjectFilePath,
+                    sourceFile = importingFile,
                     sourceContext = $"Import of {Path.GetFileName(importedPath)}",
-                    projectFile = import.ProjectFilePath,
+                    projectFile = importingFile,
                     project = projectName,
                     isRepoLocal = IsUnderRoot(importedPath, effectiveRoot),
                 });
             }
 
-            // Summary
-            var repoLocalCount = mismatches.Count(m =>
-            {
-                var json = JsonSerializer.Serialize(m);
-                return json.Contains("\"isRepoLocal\": true") || json.Contains("\"isRepoLocal\":true");
-            });
-
-            return new
+            return (object)new
             {
                 binlogPath,
                 repoRoot = effectiveRoot,
@@ -488,87 +458,34 @@ public static partial class BinlogTools
     }
 
     /// <summary>
-    /// Infers the repo root from the binlog's project files.
+    /// Infers the repo root from the binlog's project files using the index.
     /// Walks up from the main project file looking for common repo root indicators.
     /// </summary>
-    private static string? InferRepoRoot(Build build)
+    private static string? InferRepoRootFromIndex(BinlogIndex index)
     {
         string? mainProjectFile = null;
-
-        build.VisitAllChildren<BaseNode>(node =>
+        for (long i = 0; i < index.Projects.Count; i++)
         {
-            if (mainProjectFile != null) return;
-            if (node is Project p && !string.IsNullOrEmpty(p.ProjectFile))
-            {
-                mainProjectFile = p.ProjectFile;
-            }
-        });
+            var file = index.GetString(index.Projects[i].ProjectFileId);
+            if (!string.IsNullOrEmpty(file)) { mainProjectFile = file; break; }
+        }
 
         if (string.IsNullOrEmpty(mainProjectFile)) return null;
 
-        // Walk up looking for .git, .sln, Directory.Build.props, etc.
         var dir = Path.GetDirectoryName(mainProjectFile);
         while (!string.IsNullOrEmpty(dir))
         {
-            if (Directory.Exists(Path.Combine(dir, ".git")) ||
-                Directory.GetFiles(dir, "*.sln").Length > 0 ||
-                Directory.GetFiles(dir, "*.slnx").Length > 0 ||
-                File.Exists(Path.Combine(dir, "Directory.Build.props")))
-            {
+            // The binlog may have been produced on another machine, so these paths need not exist here.
+            if (Directory.Exists(dir) &&
+                (Directory.Exists(Path.Combine(dir, ".git")) ||
+                 Directory.GetFiles(dir, "*.sln").Length > 0 ||
+                 Directory.GetFiles(dir, "*.slnx").Length > 0 ||
+                 File.Exists(Path.Combine(dir, "Directory.Build.props"))))
                 return dir;
-            }
             dir = Path.GetDirectoryName(dir);
         }
 
-        // Fall back to the project's directory
         return Path.GetDirectoryName(mainProjectFile);
-    }
-
-    /// <summary>
-    /// Gets the source context for an AddItem (which target/project defined it).
-    /// </summary>
-    private static (string? sourceFile, string? context) DetermineItemSource(AddItem addItem)
-    {
-        var current = (BaseNode?)addItem.Parent;
-        string? sourceFile = null;
-        string? context = null;
-
-        while (current != null)
-        {
-            switch (current)
-            {
-                case Target target:
-                    sourceFile ??= target.SourceFilePath;
-                    context = $"Target: {target.Name}, Item: {addItem.Name}";
-                    break;
-                case Project project:
-                    sourceFile ??= project.ProjectFile;
-                    context ??= $"Project: {project.Name}, Item: {addItem.Name}";
-                    break;
-                case ProjectEvaluation eval:
-                    sourceFile ??= eval.ProjectFile;
-                    context ??= $"Evaluation, Item: {addItem.Name}";
-                    break;
-            }
-            current = current.Parent;
-        }
-
-        return (sourceFile, context ?? $"Item: {addItem.Name}");
-    }
-
-    /// <summary>
-    /// Gets the project name for an Import node.
-    /// </summary>
-    private static string? GetProjectNameForImport(Import import)
-    {
-        var current = (BaseNode?)import.Parent;
-        while (current != null)
-        {
-            if (current is Project p) return p.Name;
-            if (current is ProjectEvaluation pe) return Path.GetFileNameWithoutExtension(pe.ProjectFile);
-            current = current.Parent;
-        }
-        return null;
     }
 
     /// <summary>

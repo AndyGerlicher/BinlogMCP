@@ -1,17 +1,21 @@
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using System.Collections.Concurrent;
 
 namespace BinlogMcp.Tools;
 
 /// <summary>
-/// Thread-safe cache for parsed binlog Build objects.
-/// Caches by file path + last modified time to detect changes.
-/// Uses LRU eviction when capacity is reached.
+/// Thread-safe cache of parsed binlog indexes, keyed by file path and invalidated when the underlying
+/// binlog changes. Uses LRU eviction when capacity is reached.
 /// </summary>
+/// <remarks>
+/// Entries are memory-mapped sidecar views rather than object trees, so a cached binlog costs a file
+/// mapping and a few small arrays instead of tens of gigabytes of managed objects. That makes the
+/// cache size limit a matter of handle hygiene rather than a defence against running out of memory.
+/// </remarks>
 public static class BinlogCache
 {
-    private static readonly ConcurrentDictionary<string, CacheEntry> _cache = new();
-    private static readonly object _evictionLock = new();
+    private static readonly ConcurrentDictionary<string, CacheEntry> Cache = new();
+    private static readonly Lock EvictionLock = new();
 
     /// <summary>
     /// Maximum number of binlogs to cache. Default is 10.
@@ -36,120 +40,125 @@ public static class BinlogCache
     private static bool GetCacheEnabled()
     {
         var envValue = Environment.GetEnvironmentVariable("BINLOG_CACHE_ENABLED");
-        if (string.Equals(envValue, "false", StringComparison.OrdinalIgnoreCase))
-            return false;
-        return true;
+        return !string.Equals(envValue, "false", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
-    /// Gets a Build object from cache or loads it from disk.
+    /// Returns the index for <paramref name="binlogPath"/>, building the sidecar on first use.
     /// </summary>
-    public static Build GetOrLoad(string binlogPath)
+    /// <remarks>
+    /// The returned instance is owned by the cache. Callers that must guarantee the mapping outlives a
+    /// concurrent eviction should use <see cref="Acquire"/> instead.
+    /// </remarks>
+    public static BinlogIndex GetOrLoad(
+        string binlogPath,
+        IProgress<IndexBuildProgress>? progress = null,
+        CancellationToken cancellationToken = default)
     {
-        if (!IsEnabled)
-            return BinaryLog.ReadBuild(binlogPath);
-
         var normalizedPath = Path.GetFullPath(binlogPath);
         var fileInfo = new FileInfo(normalizedPath);
 
         if (!fileInfo.Exists)
             throw new FileNotFoundException($"Binlog file not found: {binlogPath}");
 
+        if (!IsEnabled)
+            return BinlogIndexProvider.Open(normalizedPath, progress, cancellationToken);
+
         var cacheKey = normalizedPath.ToLowerInvariant();
         var fileLastModified = fileInfo.LastWriteTimeUtc;
 
-        // Try to get from cache
-        if (_cache.TryGetValue(cacheKey, out var entry))
+        if (Cache.TryGetValue(cacheKey, out var entry))
         {
-            // Check if file has been modified
             if (entry.LastModified == fileLastModified)
             {
                 entry.LastAccessed = DateTime.UtcNow;
-                return entry.Build;
+                return entry.Index;
             }
 
-            // File changed, remove stale entry
-            _cache.TryRemove(cacheKey, out _);
+            if (Cache.TryRemove(cacheKey, out var stale))
+                stale.Index.Release();
         }
 
-        // Load from disk
-        var build = BinaryLog.ReadBuild(normalizedPath);
-
-        // Add to cache with eviction if needed
-        var newEntry = new CacheEntry(build, fileLastModified);
-        AddToCache(cacheKey, newEntry);
-
-        return build;
+        var index = BinlogIndexProvider.Open(normalizedPath, progress, cancellationToken);
+        AddToCache(cacheKey, new CacheEntry(index, fileLastModified));
+        return index;
     }
+
+    /// <summary>
+    /// Returns a leased index whose mapping is guaranteed to stay valid until the lease is disposed.
+    /// </summary>
+    public static IndexLease Acquire(
+        string binlogPath,
+        IProgress<IndexBuildProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+        => new(GetOrLoad(binlogPath, progress, cancellationToken).AddRef());
 
     private static void AddToCache(string key, CacheEntry entry)
     {
-        // Check if we need to evict
-        if (_cache.Count >= MaxCacheSize)
+        lock (EvictionLock)
         {
-            lock (_evictionLock)
+            while (Cache.Count >= MaxCacheSize)
             {
-                // Double-check after acquiring lock
-                if (_cache.Count >= MaxCacheSize)
-                {
-                    EvictLeastRecentlyUsed();
-                }
+                if (!EvictLeastRecentlyUsed())
+                    break;
             }
-        }
 
-        _cache[key] = entry;
+            if (Cache.TryRemove(key, out var previous))
+                previous.Index.Release();
+
+            Cache[key] = entry;
+        }
     }
 
-    private static void EvictLeastRecentlyUsed()
+    private static bool EvictLeastRecentlyUsed()
     {
-        // Find the least recently used entry
-        var lruKey = _cache
+        var lruKey = Cache
             .OrderBy(kvp => kvp.Value.LastAccessed)
             .Select(kvp => kvp.Key)
             .FirstOrDefault();
 
-        if (lruKey != null)
+        if (lruKey is null || !Cache.TryRemove(lruKey, out var evicted))
+            return false;
+
+        evicted.Index.Release();
+        return true;
+    }
+
+    /// <summary>Gets the current number of cached binlogs.</summary>
+    public static int Count => Cache.Count;
+
+    /// <summary>Clears all cached binlogs.</summary>
+    public static void Clear()
+    {
+        foreach (var key in Cache.Keys.ToArray())
         {
-            _cache.TryRemove(lruKey, out _);
+            if (Cache.TryRemove(key, out var entry))
+                entry.Index.Release();
         }
     }
 
-    /// <summary>
-    /// Gets the current number of cached binlogs.
-    /// </summary>
-    public static int Count => _cache.Count;
-
-    /// <summary>
-    /// Clears all cached binlogs.
-    /// </summary>
-    public static void Clear()
-    {
-        _cache.Clear();
-    }
-
-    /// <summary>
-    /// Removes a specific binlog from the cache.
-    /// </summary>
+    /// <summary>Removes a specific binlog from the cache.</summary>
     public static bool Remove(string binlogPath)
     {
         var normalizedPath = Path.GetFullPath(binlogPath).ToLowerInvariant();
-        return _cache.TryRemove(normalizedPath, out _);
+        if (!Cache.TryRemove(normalizedPath, out var entry))
+            return false;
+
+        entry.Index.Release();
+        return true;
     }
 
-    /// <summary>
-    /// Gets cache statistics for monitoring.
-    /// </summary>
+    /// <summary>Gets cache statistics for monitoring.</summary>
     public static CacheStats GetStats()
     {
-        var entries = _cache.ToArray();
-        var totalMemoryEstimate = entries.Sum(e => EstimateMemoryUsage(e.Value.Build));
+        var entries = Cache.ToArray();
 
         return new CacheStats
         {
             CachedCount = entries.Length,
             MaxSize = MaxCacheSize,
             IsEnabled = IsEnabled,
-            EstimatedMemoryMB = totalMemoryEstimate / 1024.0 / 1024.0,
+            EstimatedMemoryMB = entries.Sum(e => EstimateMemoryUsage(e.Value.Index)) / 1024.0 / 1024.0,
             CachedFiles = entries.Select(e => new CachedFileInfo
             {
                 Path = e.Key,
@@ -159,38 +168,72 @@ public static class BinlogCache
         };
     }
 
-    private static long EstimateMemoryUsage(Build build)
-    {
-        // Rough estimate based on typical binlog memory overhead
-        // The parsed tree is typically 5-10x the file size
-        // We estimate based on node count with a more conservative multiplier
-        long nodeCount = 0;
-        build.VisitAllChildren<BaseNode>(_ => nodeCount++);
-        // ~50 bytes per node is more realistic for the tree structure itself
-        // String content is interned/shared so less overhead than expected
-        return nodeCount * 50;
-    }
+    /// <summary>
+    /// Estimates the resident cost of a cached index.
+    /// </summary>
+    /// <remarks>
+    /// Only the small, always-touched tables are counted. The bulk sections are paged in on demand by
+    /// the OS, so charging their full on-disk size to the process would be misleading.
+    /// </remarks>
+    private static long EstimateMemoryUsage(BinlogIndex index)
+        => (index.Projects.Count * ProjectRecord.Size)
+           + (index.Evaluations.Count * EvaluationRecord.Size)
+           + (index.Targets.Count * TargetRecord.Size)
+           + (index.Tasks.Count * TaskRecord.Size)
+           + (index.Diagnostics.Count * DiagnosticRecord.Size)
+           + (index.StringOffsets.Count * sizeof(long))
+           + 4096;
 
-    private sealed class CacheEntry(Build build, DateTime lastModified)
+    private sealed class CacheEntry(BinlogIndex index, DateTime lastModified)
     {
-        public Build Build { get; } = build;
+        public BinlogIndex Index { get; } = index;
         public DateTime LastModified { get; } = lastModified;
         public DateTime LastAccessed { get; set; } = DateTime.UtcNow;
     }
 
+    /// <summary>Aggregate statistics describing the cache's contents.</summary>
     public sealed class CacheStats
     {
+        /// <summary>Number of binlogs currently cached.</summary>
         public int CachedCount { get; init; }
+
+        /// <summary>Configured maximum number of cached binlogs.</summary>
         public int MaxSize { get; init; }
+
+        /// <summary>Whether caching is enabled.</summary>
         public bool IsEnabled { get; init; }
+
+        /// <summary>Approximate resident size of the cached indexes.</summary>
         public double EstimatedMemoryMB { get; init; }
+
+        /// <summary>Details of each cached binlog.</summary>
         public List<CachedFileInfo> CachedFiles { get; init; } = [];
     }
 
+    /// <summary>Describes one cached binlog.</summary>
     public sealed class CachedFileInfo
     {
+        /// <summary>Normalized path of the binlog.</summary>
         public required string Path { get; init; }
+
+        /// <summary>Last write time of the binlog when it was indexed.</summary>
         public DateTime LastModified { get; init; }
+
+        /// <summary>When the entry was last read from the cache.</summary>
         public DateTime LastAccessed { get; init; }
     }
+}
+
+/// <summary>
+/// Keeps a cached index's memory mapping alive for the duration of a query.
+/// </summary>
+public readonly struct IndexLease : IDisposable
+{
+    internal IndexLease(BinlogIndex index) => Index = index;
+
+    /// <summary>The leased index.</summary>
+    public BinlogIndex Index { get; }
+
+    /// <summary>Releases the lease.</summary>
+    public void Dispose() => Index.Release();
 }

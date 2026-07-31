@@ -78,3 +78,7 @@ test-data/Roslyn/
 *.bak
 *.swp
 *~
+
+# Binlog sidecar indexes
+*.binlogidx
+*.binlogidx.tmp*

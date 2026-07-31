@@ -1,8 +1,7 @@
-using Microsoft.Build.Logging.StructuredLogger;
+using BinlogMcp.Indexing;
 using ModelContextProtocol.Server;
 using System.ComponentModel;
 using System.Text.Json;
-using MSBuildTask = Microsoft.Build.Logging.StructuredLogger.Task;
 
 namespace BinlogMcp.Tools;
 
@@ -18,180 +17,135 @@ public static partial class BinlogTools
         if (string.IsNullOrWhiteSpace(query))
             return JsonSerializer.Serialize(new { error = "Search query cannot be empty" }, JsonOptions);
 
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            var results = new SearchResults();
+            var effectiveLimit = ClampLimit(limit);
             var searchAll = string.Equals(searchType, "all", StringComparison.OrdinalIgnoreCase);
+            var doMessages  = searchAll || searchType.Equals("messages",   StringComparison.OrdinalIgnoreCase);
+            var doErrors    = searchAll || searchType.Equals("errors",     StringComparison.OrdinalIgnoreCase);
+            var doWarnings  = searchAll || searchType.Equals("warnings",   StringComparison.OrdinalIgnoreCase);
+            var doTargets   = searchAll || searchType.Equals("targets",    StringComparison.OrdinalIgnoreCase);
+            var doTasks     = searchAll || searchType.Equals("tasks",      StringComparison.OrdinalIgnoreCase);
+            var doProperties= searchAll || searchType.Equals("properties", StringComparison.OrdinalIgnoreCase);
 
-            build.VisitAllChildren<BaseNode>(node =>
+            // One parallel scan over the string table - O(distinct strings), not O(rows)
+            var stringMatches = BinlogSearch.MatchStrings(index, query);
+
+            var errors   = new List<object>();
+            var warnings = new List<object>();
+
+            if (doErrors || doWarnings)
             {
-                switch (node)
+                for (long i = 0; i < index.Diagnostics.Count; i++)
                 {
-                    case Error e when (searchAll || searchType.Equals("errors", StringComparison.OrdinalIgnoreCase)):
-                        if (MatchesQuery(e.Text, query) || MatchesQuery(e.Code, query))
-                        {
-                            results.Errors.Add(new SearchError
-                            {
-                                Message = e.Text,
-                                Code = e.Code,
-                                File = e.File,
-                                LineNumber = e.LineNumber,
-                                Project = e.ProjectFile
-                            });
-                        }
-                        break;
+                    var d = index.Diagnostics[i];
+                    var isError = d.Kind == DiagnosticKind.Error;
+                    if (isError ? !doErrors : !doWarnings)
+                        continue;
+                    var msgId  = d.MessageId;
+                    var codeId = d.CodeId;
+                    if (!((uint)msgId  < (uint)stringMatches.Length && stringMatches[msgId]) &&
+                        !((uint)codeId < (uint)stringMatches.Length && stringMatches[codeId]))
+                        continue;
 
-                    case Warning w when (searchAll || searchType.Equals("warnings", StringComparison.OrdinalIgnoreCase)):
-                        if (MatchesQuery(w.Text, query) || MatchesQuery(w.Code, query))
-                        {
-                            results.Warnings.Add(new SearchWarning
-                            {
-                                Message = w.Text,
-                                Code = w.Code,
-                                File = w.File,
-                                LineNumber = w.LineNumber,
-                                Project = w.ProjectFile
-                            });
-                        }
-                        break;
-
-                    case Message m when (searchAll || searchType.Equals("messages", StringComparison.OrdinalIgnoreCase)):
-                        if (MatchesQuery(m.Text, query))
-                        {
-                            results.Messages.Add(new SearchMessage
-                            {
-                                Text = m.Text,
-                                Project = GetProjectName(m)
-                            });
-                        }
-                        break;
-
-                    case Target t when (searchAll || searchType.Equals("targets", StringComparison.OrdinalIgnoreCase)):
-                        if (MatchesQuery(t.Name, query))
-                        {
-                            results.Targets.Add(new SearchTarget
-                            {
-                                Name = t.Name,
-                                Project = t.Project?.Name,
-                                Succeeded = t.Succeeded,
-                                DurationMs = GetDurationMs(t.StartTime, t.EndTime)
-                            });
-                        }
-                        break;
-
-                    case MSBuildTask task when (searchAll || searchType.Equals("tasks", StringComparison.OrdinalIgnoreCase)):
-                        if (MatchesQuery(task.Name, query))
-                        {
-                            results.Tasks.Add(new SearchTask
-                            {
-                                Name = task.Name,
-                                Project = GetProjectName(task),
-                                ParentTarget = task.Parent is Target target ? target.Name : null,
-                                DurationMs = GetDurationMs(task.StartTime, task.EndTime)
-                            });
-                        }
-                        break;
-
-                    case Property p when (searchAll || searchType.Equals("properties", StringComparison.OrdinalIgnoreCase)):
-                        if (MatchesQuery(p.Name, query) || MatchesQuery(p.Value, query))
-                        {
-                            results.Properties.Add(new SearchProperty
-                            {
-                                Name = p.Name,
-                                Value = p.Value,
-                                Project = GetProjectName(p)
-                            });
-                        }
-                        break;
+                    var entry = (object)new
+                    {
+                        message    = index.GetString(d.MessageId),
+                        code       = index.GetString(d.CodeId),
+                        file       = index.GetString(d.FileId),
+                        lineNumber = d.LineNumber,
+                        project    = index.GetString(d.ProjectFileId) ?? index.GetProjectFile(d.Scope)
+                    };
+                    if (isError) errors.Add(entry);
+                    else         warnings.Add(entry);
                 }
-            });
+            }
 
-            // Apply limits
-            return new
+            var targets = new List<object>();
+            if (doTargets)
             {
-                file = binlogPath,
+                for (long i = 0; i < index.Targets.Count; i++)
+                {
+                    if (targets.Count >= effectiveLimit) break;
+                    var t = index.Targets[i];
+                    if ((uint)t.NameId >= (uint)stringMatches.Length || !stringMatches[t.NameId]) continue;
+                    targets.Add(new
+                    {
+                        name      = index.GetString(t.NameId),
+                        project   = index.GetProjectName(t.ParentScope),
+                        succeeded = t.Succeeded == 1,
+                        durationMs = Math.Round(BinlogIndexQuery.DurationMs(t.StartTicks, t.EndTicks), 1)
+                    });
+                }
+            }
+
+            var tasks = new List<object>();
+            if (doTasks)
+            {
+                for (long i = 0; i < index.Tasks.Count; i++)
+                {
+                    if (tasks.Count >= effectiveLimit) break;
+                    var t = index.Tasks[i];
+                    if ((uint)t.NameId >= (uint)stringMatches.Length || !stringMatches[t.NameId]) continue;
+                    tasks.Add(new
+                    {
+                        name         = index.GetString(t.NameId),
+                        project      = index.GetProjectName(t.ParentScope),
+                        parentTarget = index.GetTargetName(t.ParentScope),
+                        durationMs   = Math.Round(BinlogIndexQuery.DurationMs(t.StartTicks, t.EndTicks), 1)
+                    });
+                }
+            }
+
+            var properties = new List<object>();
+            var propDedup  = new HashSet<string>(StringComparer.Ordinal);
+            if (doProperties)
+            {
+                for (long i = 0; i < index.Properties.Count; i++)
+                {
+                    if (properties.Count >= effectiveLimit) break;
+                    var p = index.Properties[i];
+                    var nameHit = (uint)p.NameId  < (uint)stringMatches.Length && stringMatches[p.NameId];
+                    var valHit  = (uint)p.ValueId < (uint)stringMatches.Length && stringMatches[p.ValueId];
+                    if (!nameHit && !valHit) continue;
+
+                    var name  = index.GetString(p.NameId);
+                    var value = index.GetString(p.ValueId);
+                    var proj  = index.GetProjectName(p.Scope);
+                    if (!propDedup.Add($"{proj}:{name}={value}")) continue;
+                    properties.Add(new { name, value, project = proj });
+                }
+            }
+
+            var messages      = new List<object>();
+            long messageCount = 0;
+            if (doMessages)
+            {
+                var msgMatches = BinlogSearch.FindMessages(index, stringMatches, effectiveLimit, out messageCount);
+                foreach (var m in msgMatches)
+                    messages.Add(new { text = m.Text, project = index.GetProjectName(m.Scope) });
+            }
+
+            return (object)new
+            {
+                file         = binlogPath,
                 query,
                 searchType,
-                totalMatches = results.TotalCount,
-                errors = results.Errors.Take(limit).ToList(),
-                errorCount = results.Errors.Count,
-                warnings = results.Warnings.Take(limit).ToList(),
-                warningCount = results.Warnings.Count,
-                messages = results.Messages.Take(limit).ToList(),
-                messageCount = results.Messages.Count,
-                targets = results.Targets.Take(limit).ToList(),
-                targetCount = results.Targets.Count,
-                tasks = results.Tasks.Take(limit).ToList(),
-                taskCount = results.Tasks.Count,
-                properties = results.Properties.DistinctBy(p => $"{p.Name}={p.Value}").Take(limit).ToList(),
-                propertyCount = results.Properties.DistinctBy(p => $"{p.Name}={p.Value}").Count()
+                totalMatches = errors.Count + warnings.Count + messages.Count + targets.Count + tasks.Count + properties.Count,
+                errors       = errors.Take(effectiveLimit).ToList(),
+                errorCount   = errors.Count,
+                warnings     = warnings.Take(effectiveLimit).ToList(),
+                warningCount = warnings.Count,
+                messages     = messages.Take(effectiveLimit).ToList(),
+                messageCount,
+                targets      = targets.Take(effectiveLimit).ToList(),
+                targetCount  = targets.Count,
+                tasks        = tasks.Take(effectiveLimit).ToList(),
+                taskCount    = tasks.Count,
+                properties   = properties.Take(effectiveLimit).ToList(),
+                propertyCount = properties.Count
             };
         });
-    }
-
-    private static bool MatchesQuery(string? text, string query)
-    {
-        return !string.IsNullOrEmpty(text) && text.Contains(query, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private class SearchResults
-    {
-        public List<SearchError> Errors { get; } = [];
-        public List<SearchWarning> Warnings { get; } = [];
-        public List<SearchMessage> Messages { get; } = [];
-        public List<SearchTarget> Targets { get; } = [];
-        public List<SearchTask> Tasks { get; } = [];
-        public List<SearchProperty> Properties { get; } = [];
-
-        public int TotalCount => Errors.Count + Warnings.Count + Messages.Count +
-                                  Targets.Count + Tasks.Count + Properties.Count;
-    }
-
-    private class SearchError
-    {
-        public string? Message { get; set; }
-        public string? Code { get; set; }
-        public string? File { get; set; }
-        public int LineNumber { get; set; }
-        public string? Project { get; set; }
-    }
-
-    private class SearchWarning
-    {
-        public string? Message { get; set; }
-        public string? Code { get; set; }
-        public string? File { get; set; }
-        public int LineNumber { get; set; }
-        public string? Project { get; set; }
-    }
-
-    private class SearchMessage
-    {
-        public string? Text { get; set; }
-        public string? Project { get; set; }
-    }
-
-    private class SearchTarget
-    {
-        public string? Name { get; set; }
-        public string? Project { get; set; }
-        public bool Succeeded { get; set; }
-        public double DurationMs { get; set; }
-    }
-
-    private class SearchTask
-    {
-        public string? Name { get; set; }
-        public string? Project { get; set; }
-        public string? ParentTarget { get; set; }
-        public double DurationMs { get; set; }
-    }
-
-    private class SearchProperty
-    {
-        public string? Name { get; set; }
-        public string? Value { get; set; }
-        public string? Project { get; set; }
     }
 
     [McpServerTool, Description("Gets MSBuild properties from a binlog file. Can filter by name or get all properties.")]
@@ -205,53 +159,14 @@ public static partial class BinlogTools
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "MSBuild Properties", build =>
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "MSBuild Properties", index =>
         {
-            var properties = new List<Property>();
-            build.VisitAllChildren<Property>(p => properties.Add(p));
+            var effectiveLimit = ClampLimit(limit);
 
-            // Group by name to get unique property name-value pairs with project context
-            var filteredProperties = properties
-                .Where(p => p.Name.MatchesFilter(nameFilter))
-                .ToList();
+            bool[]? nameFilterMatches = null;
+            if (!string.IsNullOrEmpty(nameFilter))
+                nameFilterMatches = BinlogSearch.MatchStrings(index, nameFilter);
 
-            object propertyData;
-            if (includeOrigin)
-            {
-                propertyData = filteredProperties
-                    .Select(p =>
-                    {
-                        var origin = GetPropertyOriginInfo(p);
-                        return new
-                        {
-                            name = p.Name,
-                            value = p.Value,
-                            project = GetProjectName(p),
-                            sourceFile = origin.sourceFile,
-                            context = origin.context
-                        };
-                    })
-                    .DistinctBy(p => $"{p.project}:{p.name}={p.value}:{p.sourceFile}")
-                    .OrderBy(p => p.name)
-                    .Take(limit)
-                    .ToList();
-            }
-            else
-            {
-                propertyData = filteredProperties
-                    .Select(p => new
-                    {
-                        name = p.Name,
-                        value = p.Value,
-                        project = GetProjectName(p)
-                    })
-                    .DistinctBy(p => $"{p.project}:{p.name}={p.value}")
-                    .OrderBy(p => p.name)
-                    .Take(limit)
-                    .ToList();
-            }
-
-            // Common important properties to highlight
             var commonPropertyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "Configuration", "Platform", "TargetFramework", "TargetFrameworks",
@@ -260,60 +175,95 @@ public static partial class BinlogTools
                 "MSBuildProjectDirectory", "MSBuildProjectFile"
             };
 
-            var importantProperties = properties
-                .Where(p => commonPropertyNames.Contains(p.Name))
-                .Select(p => new { name = p.Name, value = p.Value })
-                .DistinctBy(p => p.name)
-                .OrderBy(p => p.name)
+            // Track distinct property name ids for the total count
+            var distinctNameIds = new HashSet<int>();
+            // For important properties: latest assignment by Sequence
+            var importantLatest = new Dictionary<string, (int ValueId, int Sequence)>(StringComparer.OrdinalIgnoreCase);
+
+            // Intermediate rows before dedup/sort
+            var rows = new List<(int NameId, int ValueId, int Scope, int LocationId, PropertySourceKind Source, int Sequence)>();
+
+            for (long i = 0; i < index.Properties.Count; i++)
+            {
+                var p = index.Properties[i];
+                if (nameFilterMatches != null &&
+                    ((uint)p.NameId >= (uint)nameFilterMatches.Length || !nameFilterMatches[p.NameId]))
+                    continue;
+
+                distinctNameIds.Add(p.NameId);
+
+                var nameStr = index.GetString(p.NameId);
+                if (nameStr != null && commonPropertyNames.Contains(nameStr))
+                {
+                    if (!importantLatest.TryGetValue(nameStr, out var ex) || p.Sequence > ex.Sequence)
+                        importantLatest[nameStr] = (p.ValueId, p.Sequence);
+                }
+
+                // Cap intermediate buffer to avoid runaway allocation
+                if (rows.Count < MaxLimit * 4)
+                    rows.Add((p.NameId, p.ValueId, p.Scope, p.LocationId, p.Source, p.Sequence));
+            }
+
+            var importantProperties = importantLatest
+                .OrderBy(kv => kv.Key)
+                .Select(kv => new { name = kv.Key, value = index.GetString(kv.Value.ValueId) })
                 .ToList();
 
-            return new
+            object propertyData;
+            if (includeOrigin)
             {
-                file = binlogPath,
+                propertyData = rows
+                    .Select(r =>
+                    {
+                        var name     = index.GetString(r.NameId);
+                        var value    = index.GetString(r.ValueId);
+                        var proj     = index.GetProjectName(r.Scope);
+                        var projFile = index.GetProjectFile(r.Scope);
+                        var location = index.GetString(r.LocationId);
+                        var target   = index.GetTargetName(r.Scope);
+                        string? context =
+                            target != null            ? $"Target: {target}" :
+                            r.Source == PropertySourceKind.Evaluation ? "Project evaluation" :
+                            r.Source == PropertySourceKind.Global     ? "Initial properties (environment/global)" :
+                                                                         "Unknown source";
+                        return new { name, value, project = proj, sourceFile = location, context, projFile, _seq = r.Sequence };
+                    })
+                    .Where(r => r.name != null)
+                    .DistinctBy(r => $"{r.projFile}:{r.name}={r.value}:{r.sourceFile}")
+                    .OrderBy(r => r.name)
+                    .Take(effectiveLimit)
+                    .Select(r => new { r.name, r.value, project = r.project, r.sourceFile, r.context })
+                    .ToList();
+            }
+            else
+            {
+                propertyData = rows
+                    .Select(r => new
+                    {
+                        name     = index.GetString(r.NameId),
+                        value    = index.GetString(r.ValueId),
+                        project  = index.GetProjectName(r.Scope),
+                        projFile = index.GetProjectFile(r.Scope)
+                    })
+                    .Where(r => r.name != null)
+                    .DistinctBy(r => $"{r.projFile}:{r.name}={r.value}")
+                    .OrderBy(r => r.name)
+                    .Take(effectiveLimit)
+                    .Select(r => new { r.name, r.value, r.project })
+                    .ToList();
+            }
+
+            return (object)new
+            {
+                file            = binlogPath,
                 nameFilter,
                 includeOrigin,
-                totalProperties = properties.DistinctBy(p => p.Name).Count(),
-                returnedCount = ((System.Collections.ICollection)propertyData).Count,
+                totalProperties = distinctNameIds.Count,
+                returnedCount   = ((System.Collections.ICollection)propertyData).Count,
                 importantProperties,
-                properties = propertyData
+                properties      = propertyData
             };
         });
-    }
-
-    private static (string? sourceFile, string? context) GetPropertyOriginInfo(Property prop)
-    {
-        // Walk up the parent tree to find source information
-        var current = prop.Parent;
-        string? sourceFile = null;
-        string? context = null;
-
-        while (current != null)
-        {
-            switch (current)
-            {
-                case Target target:
-                    sourceFile ??= target.SourceFilePath;
-                    context = $"Target: {target.Name}";
-                    break;
-                case Project project:
-                    sourceFile ??= project.ProjectFile;
-                    context ??= $"Project: {project.Name}";
-                    break;
-                case ProjectEvaluation eval:
-                    sourceFile ??= eval.ProjectFile;
-                    context ??= "Project evaluation";
-                    break;
-                case Folder folder:
-                    if (folder.Name.Equals("Properties", StringComparison.OrdinalIgnoreCase))
-                        context ??= "Properties block";
-                    else if (folder.Name.Equals("InitialProperties", StringComparison.OrdinalIgnoreCase))
-                        context ??= "Initial properties (environment/global)";
-                    break;
-            }
-            current = current.Parent;
-        }
-
-        return (sourceFile, context ?? "Unknown source");
     }
 
     [McpServerTool, Description("Gets MSBuild item groups from a binlog file (Compile, Reference, PackageReference, etc.)")]
@@ -326,129 +276,113 @@ public static partial class BinlogTools
         var formatError = TryParseFormatWithError(format, out var outputFormat);
         if (formatError != null) return formatError;
 
-        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "MSBuild Items", build =>
+        return ExecuteBinlogToolWithFormat(binlogPath, outputFormat, "MSBuild Items", index =>
         {
-            var addItems = new List<AddItem>();
-            build.VisitAllChildren<AddItem>(a => addItems.Add(a));
+            var effectiveLimit = ClampLimit(limit);
 
             if (string.IsNullOrEmpty(itemType))
             {
-                // Return summary of all item types
-                var itemTypeSummary = addItems
-                    .GroupBy(a => a.Name)
-                    .Select(g => new
-                    {
-                        itemType = g.Key,
-                        count = g.Sum(a => a.Children.OfType<Item>().Count())
-                    })
+                // Summary: count items per type (Evaluation + AddItem rows only)
+                var typeCounts = new Dictionary<int, long>();
+                for (long i = 0; i < index.Items.Count; i++)
+                {
+                    var item = index.Items[i];
+                    if (item.Source != ItemSourceKind.Evaluation && item.Source != ItemSourceKind.AddItem)
+                        continue;
+                    typeCounts.TryGetValue(item.ItemTypeId, out var c);
+                    typeCounts[item.ItemTypeId] = c + 1;
+                }
+
+                var itemTypeSummary = typeCounts
+                    .Select(kv => new { itemType = index.GetString(kv.Key), count = kv.Value })
+                    .Where(x => x.itemType != null)
                     .OrderByDescending(x => x.count)
                     .ToList();
 
-                return new
-                {
-                    file = binlogPath,
-                    totalItemTypes = itemTypeSummary.Count,
-                    itemTypes = itemTypeSummary
-                };
+                return (object)new { file = binlogPath, totalItemTypes = itemTypeSummary.Count, itemTypes = itemTypeSummary };
             }
 
-            // Get specific item type
-            var items = addItems
-                .Where(a => a.Name.Equals(itemType, StringComparison.OrdinalIgnoreCase))
-                .SelectMany(a => a.Children.OfType<Item>().Select(item => new
-                {
-                    include = item.Text,
-                    project = GetProjectFile(a),
-                    metadata = GetItemMetadata(item)
-                }))
-                .DistinctBy(i => $"{i.project}:{i.include}")
-                .Take(limit)
-                .ToList();
-
-            return new
+            // Resolve the item type name to a string id once (scan string table, not item rows)
+            var typeId = -1;
+            for (var si = 0; si < (int)index.StringCount; si++)
             {
-                file = binlogPath,
-                itemType,
-                totalItems = items.Count,
-                items
-            };
+                if (string.Equals(index.GetString(si), itemType, StringComparison.OrdinalIgnoreCase))
+                {
+                    typeId = si;
+                    break;
+                }
+            }
+
+            if (typeId < 0)
+                return (object)new { file = binlogPath, itemType, totalItems = 0, items = Array.Empty<object>() };
+
+            var items  = new List<object>();
+            var dedup  = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (long i = 0; i < index.Items.Count; i++)
+            {
+                if (items.Count >= effectiveLimit) break;
+                var item = index.Items[i];
+                if (item.ItemTypeId != typeId) continue;
+                if (item.Source != ItemSourceKind.Evaluation && item.Source != ItemSourceKind.AddItem) continue;
+
+                var spec     = index.GetString(item.SpecId);
+                var projFile = index.GetProjectFile(item.Scope);
+                if (!dedup.Add($"{projFile}:{spec}")) continue;
+
+                var metadata = CollectItemMetadataDict(index, i);
+                items.Add(new { include = spec, project = projFile, metadata });
+            }
+
+            return (object)new { file = binlogPath, itemType, totalItems = items.Count, items };
         });
     }
 
-    private static Dictionary<string, string>? GetItemMetadata(Item item)
+    private static Dictionary<string, string>? CollectItemMetadataDict(BinlogIndex index, long itemRow)
     {
-        var metadata = new Dictionary<string, string>();
-        foreach (var child in item.Children.OfType<Metadata>())
-        {
-            metadata[child.Name] = child.Value;
-        }
-        return metadata.Count > 0 ? metadata : null;
+        var pairs = index.GetItemMetadata(itemRow).ToList();
+        if (pairs.Count == 0) return null;
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, value) in pairs)
+            dict[name] = value ?? "";
+        return dict;
     }
 
     [McpServerTool, Description("Detects MSBuild properties that are set multiple times, which can indicate conflicts, unintended overrides, or inefficiency")]
     public static string GetPropertyReassignments(
         [Description("Path to the binlog file")] string binlogPath,
         [Description("Filter to specific property name (optional)")] string? propertyFilter = null,
-        [Description("Minimum number of assignments to show (default: 2)")] int minAssignments = 2)
+        [Description("Minimum number of assignments to show (default: 2)")] int minAssignments = 2,
+        [Description("Maximum assignments to list per property (default: 20)")] int maxAssignmentsPerProperty = 20)
     {
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            var propertyAssignments = new Dictionary<string, List<PropertyAssignmentInfo>>(StringComparer.OrdinalIgnoreCase);
+            bool[]? filterMatches = null;
+            if (!string.IsNullOrEmpty(propertyFilter))
+                filterMatches = BinlogSearch.MatchStrings(index, propertyFilter);
 
-            build.VisitAllChildren<Property>(prop =>
+            var sampleCap = Math.Clamp(maxAssignmentsPerProperty, 1, 100);
+
+            // A large build records millions of property assignments and the same name recurs in every
+            // evaluation. Aggregating in one pass, and keeping only a bounded sample per name, keeps
+            // this proportional to the number of distinct property names rather than to assignments.
+            var byName = new Dictionary<int, PropertyAggregate>();
+            for (long i = 0; i < index.Properties.Count; i++)
             {
-                if (prop.Name.MatchesFilter(propertyFilter))
-                {
-                    var key = prop.Name;
-                    if (!propertyAssignments.TryGetValue(key, out var list))
-                    {
-                        list = [];
-                        propertyAssignments[key] = list;
-                    }
+                var p = index.Properties[i];
+                if (filterMatches != null &&
+                    ((uint)p.NameId >= (uint)filterMatches.Length || !filterMatches[p.NameId]))
+                    continue;
 
-                    list.Add(new PropertyAssignmentInfo
-                    {
-                        Value = prop.Value,
-                        Project = GetProjectName(prop),
-                        SourceFile = GetPropertySourceFile(prop)
-                    });
+                if (!byName.TryGetValue(p.NameId, out var aggregate))
+                {
+                    aggregate = new PropertyAggregate();
+                    byName[p.NameId] = aggregate;
                 }
-            });
 
-            // Find properties with multiple assignments
-            var reassignments = propertyAssignments
-                .Where(kv => kv.Value.Count >= minAssignments)
-                .OrderByDescending(kv => kv.Value.Count)
-                .Select(kv =>
-                {
-                    var assignments = kv.Value;
-                    var distinctValues = assignments.Select(a => a.Value).Distinct().ToList();
-                    var hasConflict = distinctValues.Count > 1;
+                aggregate.Add(p, sampleCap);
+            }
 
-                    return new
-                    {
-                        property = kv.Key,
-                        assignmentCount = assignments.Count,
-                        distinctValueCount = distinctValues.Count,
-                        hasConflict,
-                        finalValue = assignments.LastOrDefault()?.Value,
-                        assignments = assignments
-                            .Select(a => new
-                            {
-                                value = TruncateValue(a.Value, 100),
-                                project = a.Project,
-                                sourceFile = a.SourceFile
-                            })
-                            .ToList()
-                    };
-                })
-                .ToList();
-
-            // Categorize
-            var conflicts = reassignments.Where(r => r.hasConflict).ToList();
-            var redundant = reassignments.Where(r => !r.hasConflict).ToList();
-
-            // Common problematic properties to highlight
             var commonConflictProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "Configuration", "Platform", "TargetFramework", "OutputPath",
@@ -456,48 +390,89 @@ public static partial class BinlogTools
                 "AssemblyName", "RootNamespace", "Version"
             };
 
-            var importantConflicts = conflicts
-                .Where(c => commonConflictProps.Contains(c.property))
+            var reassignments = byName
+                .Where(kv => kv.Value.Count >= minAssignments)
+                .OrderByDescending(kv => kv.Value.Count)
+                .Take(MaxLimit)
+                .Select(kv =>
+                {
+                    var aggregate = kv.Value;
+                    var sorted = aggregate.Sample.OrderBy(p => p.Sequence).ToList();
+                    return new
+                    {
+                        property = index.GetString(kv.Key) ?? "",
+                        assignmentCount = aggregate.Count,
+                        distinctValueCount = aggregate.DistinctValueCount,
+                        hasConflict = aggregate.DistinctValueCount > 1,
+                        finalValue = index.GetString(aggregate.FinalValueId),
+                        assignmentsTruncated = aggregate.Count > sorted.Count,
+                        assignments = sorted.Select(p => new
+                        {
+                            value = TruncateValue(index.GetString(p.ValueId), 100),
+                            project = index.GetProjectName(p.Scope),
+                            sourceFile = index.GetString(p.LocationId)
+                        }).ToList()
+                    };
+                })
                 .ToList();
 
-            return new
+            var conflicts = reassignments.Where(r => r.hasConflict).ToList();
+            var redundant = reassignments.Where(r => !r.hasConflict).ToList();
+            var importantConflicts = conflicts.Where(c => commonConflictProps.Contains(c.property)).Take(DefaultLimit).ToList();
+
+            return (object)new
             {
-                file = binlogPath,
+                file            = binlogPath,
                 propertyFilter,
                 minAssignments,
-                summary = new
+                summary         = new
                 {
                     totalReassignedProperties = reassignments.Count,
-                    propertiesWithConflicts = conflicts.Count,
-                    redundantAssignments = redundant.Count,
-                    totalAssignments = reassignments.Sum(r => r.assignmentCount)
+                    propertiesWithConflicts   = conflicts.Count,
+                    redundantAssignments      = redundant.Count,
+                    totalAssignments          = reassignments.Sum(r => r.assignmentCount)
                 },
                 importantConflicts = importantConflicts.Count > 0 ? importantConflicts : null,
-                conflicts = conflicts.Take(30).ToList(),
+                conflicts          = conflicts.Take(30).ToList(),
                 redundantAssignments = redundant.Take(20).ToList()
             };
         });
     }
 
-    private static string? GetPropertySourceFile(BaseNode node)
+    /// <summary>
+    /// Running totals for one property name, holding only a bounded sample of its assignments.
+    /// </summary>
+    private sealed class PropertyAggregate
     {
-        var current = node;
-        while (current != null)
-        {
-            if (current is Project p && !string.IsNullOrEmpty(p.ProjectFile))
-                return p.ProjectFile;
-            if (current is Target t && !string.IsNullOrEmpty(t.SourceFilePath))
-                return t.SourceFilePath;
-            current = current.Parent;
-        }
-        return null;
-    }
+        private const int MaxTrackedValues = 64;
+        private readonly HashSet<int> _valueIds = [];
 
-    private class PropertyAssignmentInfo
-    {
-        public string? Value { get; set; }
-        public string? Project { get; set; }
-        public string? SourceFile { get; set; }
+        public List<PropertyRecord> Sample { get; } = [];
+
+        public int Count { get; private set; }
+
+        public int DistinctValueCount { get; private set; }
+
+        public int FinalValueId { get; private set; } = IndexFormat.NullStringId;
+
+        private int _finalSequence = int.MinValue;
+
+        public void Add(PropertyRecord record, int sampleCap)
+        {
+            Count++;
+
+            if (_valueIds.Count < MaxTrackedValues && _valueIds.Add(record.ValueId))
+                DistinctValueCount = _valueIds.Count;
+
+            if (record.Sequence > _finalSequence)
+            {
+                _finalSequence = record.Sequence;
+                FinalValueId = record.ValueId;
+            }
+
+            if (Sample.Count < sampleCap)
+                Sample.Add(record);
+        }
     }
 
     [McpServerTool, Description("Traces a property's full evaluation history - shows initial value, each reassignment, and final value with source locations")]
@@ -509,136 +484,101 @@ public static partial class BinlogTools
         if (string.IsNullOrWhiteSpace(propertyName))
             return JsonSerializer.Serialize(new { error = "Property name is required" }, JsonOptions);
 
-        return ExecuteBinlogTool(binlogPath, build =>
+        return ExecuteBinlogTool(binlogPath, index =>
         {
-            var properties = new List<(Property prop, DateTime timestamp, int order)>();
-            var order = 0;
+            // Substring scan to get candidate string ids, then exact-match to filter
+            var nameMatches = BinlogSearch.MatchStrings(index, propertyName);
 
-            build.VisitAllChildren<Property>(p =>
+            var byProject = new Dictionary<string, List<PropertyRecord>>(StringComparer.OrdinalIgnoreCase);
+            var projectFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            for (long i = 0; i < index.Properties.Count; i++)
             {
-                if (p.Name.Equals(propertyName, StringComparison.OrdinalIgnoreCase))
+                var p = index.Properties[i];
+                if ((uint)p.NameId >= (uint)nameMatches.Length || !nameMatches[p.NameId]) continue;
+                // Exact-match guard (MatchStrings is substring)
+                if (!string.Equals(index.GetString(p.NameId), propertyName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                var projName = index.GetProjectName(p.Scope) ?? "Global";
+                if (projName.FailsFilter(projectFilter)) continue;
+
+                if (!byProject.TryGetValue(projName, out var list))
                 {
-                    // Try to get timestamp from parent target/project
-                    var timestamp = GetPropertyTimestamp(p);
-                    properties.Add((p, timestamp, order++));
+                    list = [];
+                    byProject[projName] = list;
+                    projectFiles[projName] = index.GetProjectFile(p.Scope) ?? "";
                 }
-            });
+                list.Add(p);
+            }
 
-            // Group by project
-            var byProject = properties
-                .Select(p =>
-                {
-                    var projectName = GetProjectName(p.prop) ?? "Global";
-                    var projectFile = GetProjectFile(p.prop);
-
-                    if (projectName.FailsFilter(projectFilter))
-                        return null;
-
-                    var origin = GetPropertyOriginInfo(p.prop);
-
-                    return new
-                    {
-                        projectName,
-                        projectFile,
-                        value = p.prop.Value,
-                        order = p.order,
-                        timestamp = p.timestamp,
-                        sourceFile = origin.sourceFile,
-                        context = origin.context
-                    };
-                })
-                .Where(p => p != null)
-                .GroupBy(p => p!.projectName)
-                .ToDictionary(g => g.Key, g => g.OrderBy(p => p!.order).ToList());
-
-            // Build trace per project
-            var projectTraces = byProject
-                .Select(kvp =>
-                {
-                    var assignments = kvp.Value;
-                    var valueChanges = new List<object>();
-                    string? previousValue = null;
-
-                    for (int i = 0; i < assignments.Count; i++)
-                    {
-                        var a = assignments[i]!;
-                        var isChange = previousValue != null && previousValue != a.value;
-                        var isInitial = i == 0;
-                        var isFinal = i == assignments.Count - 1;
-
-                        valueChanges.Add(new
-                        {
-                            step = i + 1,
-                            value = TruncateValue(a.value, 200),
-                            previousValue = isChange ? TruncateValue(previousValue, 100) : null,
-                            sourceFile = a.sourceFile != null ? Path.GetFileName(a.sourceFile) : null,
-                            fullSourcePath = a.sourceFile,
-                            context = a.context,
-                            isInitial,
-                            isFinal,
-                            isChange
-                        });
-
-                        previousValue = a.value;
-                    }
-
-                    var distinctValues = assignments.Select(a => a!.value).Distinct().ToList();
-
-                    return new
-                    {
-                        project = kvp.Key,
-                        projectFile = assignments.FirstOrDefault()?.projectFile,
-                        totalAssignments = assignments.Count,
-                        valueChanges = distinctValues.Count - 1,
-                        initialValue = assignments.FirstOrDefault()?.value,
-                        finalValue = assignments.LastOrDefault()?.value,
-                        hasConflict = distinctValues.Count > 1,
-                        trace = valueChanges
-                    };
-                })
-                .ToList();
-
-            // Summary across all projects
-            var allValues = properties.Select(p => p.prop.Value).Distinct().ToList();
-            var allFinalValues = projectTraces
-                .Select(p => p.finalValue)
-                .Distinct()
-                .ToList();
-
-            return new
+            var projectTraces = byProject.Select(kvp =>
             {
-                file = binlogPath,
+                var sorted  = kvp.Value.OrderBy(p => p.Sequence).ToList();
+                var changes = new List<object>();
+                string? prev = null;
+
+                for (var step = 0; step < sorted.Count; step++)
+                {
+                    var rec     = sorted[step];
+                    var value   = index.GetString(rec.ValueId);
+                    var isChange  = prev != null && prev != value;
+                    var location  = index.GetString(rec.LocationId);
+                    var targetName = index.GetTargetName(rec.Scope);
+                    var context =
+                        targetName != null                           ? $"Target: {targetName}" :
+                        rec.Source == PropertySourceKind.Evaluation ? "Project evaluation" :
+                        rec.Source == PropertySourceKind.Global     ? "Initial properties (environment/global)" :
+                                                                       "Unknown source";
+                    changes.Add(new
+                    {
+                        step          = step + 1,
+                        value         = TruncateValue(value, 200),
+                        previousValue = isChange ? TruncateValue(prev, 100) : null,
+                        sourceFile    = location != null ? Path.GetFileName(location) : null,
+                        fullSourcePath = location,
+                        context,
+                        isInitial = step == 0,
+                        isFinal   = step == sorted.Count - 1,
+                        isChange
+                    });
+                    prev = value;
+                }
+
+                var distinctVals = sorted.Select(r => index.GetString(r.ValueId)).Distinct().ToList();
+                return new
+                {
+                    project          = kvp.Key,
+                    projectFile      = projectFiles.GetValueOrDefault(kvp.Key),
+                    totalAssignments = sorted.Count,
+                    valueChanges     = distinctVals.Count - 1,
+                    initialValue     = index.GetString(sorted[0].ValueId),
+                    finalValue       = index.GetString(sorted[^1].ValueId),
+                    hasConflict      = distinctVals.Count > 1,
+                    trace            = changes
+                };
+            }).ToList();
+
+            var allValues = byProject.Values
+                .SelectMany(l => l.Select(r => index.GetString(r.ValueId)))
+                .Distinct().ToList();
+            var allFinalValues = projectTraces.Select(p => p.finalValue).Distinct().ToList();
+
+            return (object)new
+            {
+                file         = binlogPath,
                 propertyName,
                 projectFilter,
-                summary = new
+                summary      = new
                 {
-                    totalAssignments = properties.Count,
-                    projectsWithProperty = projectTraces.Count,
-                    distinctValues = allValues.Count,
-                    hasInconsistentFinalValues = allFinalValues.Count > 1,
-                    allDistinctValues = allValues.Take(10).Select(v => TruncateValue(v, 100)).ToList()
+                    totalAssignments            = byProject.Values.Sum(l => l.Count),
+                    projectsWithProperty        = projectTraces.Count,
+                    distinctValues              = allValues.Count,
+                    hasInconsistentFinalValues  = allFinalValues.Count > 1,
+                    allDistinctValues           = allValues.Take(10).Select(v => TruncateValue(v, 100)).ToList()
                 },
                 projectTraces
             };
         });
     }
 
-    private static DateTime GetPropertyTimestamp(Property prop)
-    {
-        var current = prop.Parent;
-        while (current != null)
-        {
-            switch (current)
-            {
-                case Target t:
-                    return t.StartTime;
-                case Project p:
-                    return p.StartTime;
-                case ProjectEvaluation pe:
-                    return pe.StartTime;
-            }
-            current = current.Parent;
-        }
-        return DateTime.MinValue;
-    }
 }
